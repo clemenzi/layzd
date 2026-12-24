@@ -1,0 +1,31 @@
+[defaults]
+bind = "127.0.0.1"
+idle = 300
+startup_timeout = 30
+stop_timeout = 5
+max_connections = 128
+
+# Uses HOST and PORT. Set cwd to the real project directory.
+[services.cinema]
+port = 8080
+command = ["node", "server.js"]
+cwd = "/Users/vcz/Projects/cinema"
+
+# The legacy server must listen on 127.0.0.1:3001.
+[services.transcription]
+port = 8081
+target = 3001
+command = ["python3", "server.py"]
+cwd = "/Users/vcz/Projects/transcription"
+idle = 120
+startup_timeout = 120
+env = { MODEL = "local" }
+
+# Pre-create the container with a 127.0.0.1:15432 -> 5432 mapping.
+[services.postgres]
+port = 5432
+target = 15432
+command = ["docker", "start", "-a", "postgres"]
+stop = ["docker", "stop", "-t", "5", "postgres"]
+stop_timeout = 15
+idle = 600

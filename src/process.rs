@@ -1,0 +1,295 @@
+use crate::config::{LOOPBACK, Service};
+use nix::{
+    errno::Errno,
+    libc,
+    sys::signal::{Signal, killpg},
+    unistd::Pid,
+};
+use socket2::{Domain, Socket, Type};
+use std::{
+    collections::HashSet,
+    io::{self, ErrorKind},
+    net::SocketAddr,
+    path::Path,
+    process::{ExitStatus, Stdio},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    net::TcpStream,
+    process::{Child, Command},
+    signal::unix::{self, SignalKind},
+    time::{Instant, sleep, timeout_at},
+};
+
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub fn backend(port: u16) -> SocketAddr {
+    (LOOPBACK, port).into()
+}
+
+fn reserve(port: u16) -> io::Result<Socket> {
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+    socket.set_reuse_address(true)?;
+    socket.bind(&backend(port).into())?;
+    Ok(socket)
+}
+
+pub type ReservedPorts = Arc<Mutex<HashSet<u16>>>;
+
+pub struct Target {
+    port: u16,
+    dynamic: Option<ReservedPorts>,
+}
+
+impl Target {
+    pub fn select(explicit: Option<u16>, reserved: &ReservedPorts) -> io::Result<Self> {
+        if let Some(port) = explicit {
+            reserve(port)?.listen(1)?;
+            return Ok(Self {
+                port,
+                dynamic: None,
+            });
+        }
+
+        // Hold both the rejected temporary sockets and logical reservations.
+        // The latter prevent two of our own starting generations sharing a
+        // target after the socket has been released for the backend's bind.
+        let mut skipped = Vec::new();
+        let mut ports = reserved.lock().unwrap();
+        for _ in 0..32 {
+            let socket = reserve(0)?;
+            let port = socket.local_addr()?.as_socket_ipv4().unwrap().port();
+            if !ports.contains(&port) {
+                socket.listen(1)?;
+                ports.insert(port);
+                return Ok(Self {
+                    port,
+                    dynamic: Some(reserved.clone()),
+                });
+            }
+            skipped.push(socket);
+        }
+        Err(io::Error::other(
+            "could not select an unreserved backend port",
+        ))
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn keep_reserved(&mut self) {
+        self.dynamic = None;
+    }
+}
+
+impl Drop for Target {
+    fn drop(&mut self) {
+        if let Some(ports) = &self.dynamic {
+            ports.lock().unwrap().remove(&self.port);
+        }
+    }
+}
+
+pub struct Group {
+    child: Child,
+    sigchld: unix::Signal,
+}
+
+impl Group {
+    pub fn spawn(service: &Service, args: &[String], target: u16, ipc: &Path) -> io::Result<Self> {
+        let sigchld = unix::signal(SignalKind::child())?;
+        let mut command = Command::new(&args[0]);
+        command
+            .args(&args[1..])
+            .envs(&service.env)
+            .env("PORT", target.to_string())
+            .env("HOST", LOOPBACK.to_string())
+            .env("LAZY_SOCKET", ipc)
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .process_group(0);
+        if let Some(cwd) = &service.cwd {
+            command.current_dir(cwd);
+        }
+        Ok(Self {
+            child: command.spawn()?,
+            sigchld,
+        })
+    }
+
+    fn leader(&self) -> io::Result<Pid> {
+        self.child
+            .id()
+            .map(|pid| Pid::from_raw(pid as i32))
+            .ok_or_else(|| io::Error::other("process group leader already reaped"))
+    }
+
+    pub fn exited(&self) -> io::Result<bool> {
+        let pid = self.leader()?;
+        // Observe exit without reaping: the unreaped leader pins its numeric
+        // PID while we signal any remaining members of the process group.
+        // SAFETY: waitid writes to a valid, zero-initialized siginfo_t.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+            loop {
+                match Errno::result(libc::waitid(
+                    libc::P_PID,
+                    pid.as_raw() as libc::id_t,
+                    &mut info,
+                    flags,
+                )) {
+                    Ok(_) => return Ok(info.si_pid() != 0),
+                    Err(Errno::EINTR) => continue,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+    }
+
+    pub async fn wait_exit(&mut self) -> io::Result<()> {
+        while !self.exited()? {
+            self.sigchld
+                .recv()
+                .await
+                .ok_or_else(|| io::Error::other("SIGCHLD listener closed"))?;
+        }
+        Ok(())
+    }
+
+    fn signal(&self, signal: Signal) -> io::Result<()> {
+        // Prove the leader is still our child even if it has already exited.
+        self.exited()?;
+        match killpg(self.leader()?, signal) {
+            Ok(()) | Err(Errno::ESRCH) => Ok(()),
+            #[cfg(target_os = "macos")]
+            Err(Errno::EPERM) if self.exited()? && darwin_group_exited(self.leader()?) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn kill_and_reap(&mut self, deadline: Instant) -> io::Result<ExitStatus> {
+        let signalled = self.signal(Signal::SIGKILL);
+        let status = timeout_at(deadline, self.child.wait()).await;
+        signalled?;
+        status?
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn darwin_group_exited(leader: Pid) -> bool {
+    // XNU's POSIX killpg can report EPERM for a group of zombies. Confirm
+    // group membership and exit status while the unreaped leader pins its ID.
+    // These queries are only a fallback for ambiguous errors at stop time.
+    const PROC_PGRP_ONLY: u32 = 2;
+    let mut pids = [0 as libc::pid_t; 64];
+    let capacity = std::mem::size_of_val(&pids) as i32;
+    // SAFETY: libproc receives a writable array and its full size in bytes.
+    let bytes = unsafe {
+        libc::proc_listpids(
+            PROC_PGRP_ONLY,
+            leader.as_raw() as u32,
+            pids.as_mut_ptr().cast(),
+            capacity,
+        )
+    };
+    if bytes <= 0 || bytes >= capacity || bytes % size_of::<libc::pid_t>() as i32 != 0 {
+        return false;
+    }
+    let members = &pids[..bytes as usize / size_of::<libc::pid_t>()];
+    members.contains(&leader.as_raw())
+        && members.iter().all(|&pid| {
+            if pid == leader.as_raw() {
+                return true;
+            }
+            // SAFETY: proc_pidinfo gets a writable buffer of the size required
+            // for its fixed-layout PROC_PIDTBSDINFO response.
+            unsafe {
+                let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+                let size = size_of::<libc::proc_bsdinfo>() as i32;
+                let bytes = libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDTBSDINFO,
+                    0,
+                    (&mut info as *mut libc::proc_bsdinfo).cast(),
+                    size,
+                );
+                (bytes == size
+                    && (info.pbi_status == libc::SZOMB || info.pbi_pgid != leader.as_raw() as u32))
+                    || (bytes == 0 && Errno::last() == Errno::ESRCH)
+            }
+        })
+}
+
+pub async fn stop(
+    group: &mut Group,
+    service: &Service,
+    target: u16,
+    ipc: &Path,
+) -> io::Result<ExitStatus> {
+    let deadline = Instant::now() + service.stop_timeout;
+    let orderly = if let Some(args) = &service.stop {
+        custom_stop(args, group, service, target, ipc, deadline).await
+    } else {
+        match group.signal(Signal::SIGTERM) {
+            Ok(()) => match timeout_at(deadline, group.wait_exit()).await {
+                Ok(result) => result,
+                Err(_) => {
+                    eprintln!("{}: stop deadline expired, sending SIGKILL", service.name);
+                    Ok(())
+                }
+            },
+            Err(error) => Err(error),
+        }
+    };
+
+    let cleanup = Instant::now() + CLEANUP_TIMEOUT;
+    // Even when orderly stop fails, clean up the owned group. A custom stop
+    // can manage external resources, so its failure persists after reaping.
+    let status = group.kill_and_reap(cleanup).await;
+    orderly?;
+    let status = status?;
+    loop {
+        // TIME_WAIT can prevent binding after a clean stop. Check for an
+        // actual listener here, and keep the stricter bind check before spawn.
+        match timeout_at(cleanup, TcpStream::connect(backend(target))).await {
+            Ok(Err(error)) if error.kind() == ErrorKind::ConnectionRefused => return Ok(status),
+            Ok(Ok(_)) if Instant::now() < cleanup => sleep(Duration::from_millis(20)).await,
+            Ok(Err(error)) => {
+                return Err(io::Error::other(format!(
+                    "could not check backend {target} after stop: {error}"
+                )));
+            }
+            _ => {
+                return Err(io::Error::other(format!(
+                    "backend {target} did not confirm shutdown"
+                )));
+            }
+        }
+    }
+}
+
+async fn custom_stop(
+    args: &[String],
+    group: &mut Group,
+    service: &Service,
+    target: u16,
+    ipc: &Path,
+    deadline: Instant,
+) -> io::Result<()> {
+    let mut helper = Group::spawn(service, args, target, ipc)
+        .map_err(|error| io::Error::other(format!("could not spawn stop command: {error}")))?;
+    let exited = timeout_at(deadline, helper.wait_exit()).await;
+    let status = helper.kill_and_reap(Instant::now() + CLEANUP_TIMEOUT).await;
+    exited.map_err(|_| io::Error::other("stop command timed out"))??;
+    let status = status?;
+    if !status.success() {
+        return Err(io::Error::other(format!("stop command failed: {status}")));
+    }
+    timeout_at(deadline, group.wait_exit())
+        .await
+        .map_err(|_| io::Error::other("managed process still alive after stop command"))?
+}

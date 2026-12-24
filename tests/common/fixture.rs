@@ -1,0 +1,120 @@
+use super::{HOST, wait};
+use nix::{
+    sys::signal::{SigHandler, Signal, kill, signal},
+    unistd::Pid,
+};
+use std::{
+    env, fs,
+    io::{self, Read, Write},
+    net::{Ipv4Addr, TcpListener, TcpStream},
+    path::PathBuf,
+    process::{self, Command, Stdio},
+    thread,
+};
+
+pub fn run(mode: &str) {
+    let dir = PathBuf::from(env::var_os("FIXTURE_DIR").unwrap());
+    let event = |line: String| {
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(dir.join("events"))
+            .unwrap();
+        writeln!(file, "{line}").unwrap();
+    };
+    let gate = |name| wait(|| dir.join(name).exists().then_some(()));
+    match mode {
+        "stop" => {
+            event("stop called".into());
+            if env::var_os("STOP_FAIL").is_some() {
+                process::exit(12);
+            }
+            if env::var_os("STOP_GATE").is_some() {
+                gate("stop-release");
+            }
+            if env::var_os("STOP_NOOP").is_none() {
+                let pid: i32 = fs::read_to_string(dir.join("pid"))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                // The leader remains unreaped until this helper finishes.
+                let _ = kill(Pid::from_raw(pid), Signal::SIGTERM);
+            }
+        }
+        "descendant" => {
+            // SAFETY: setting SIGTERM to SIG_IGN installs no custom handler.
+            unsafe { signal(Signal::SIGTERM, SigHandler::SigIgn).unwrap() };
+            let listener = TcpListener::bind((HOST, 0)).unwrap();
+            event(format!(
+                "descendant {} {}",
+                process::id(),
+                listener.local_addr().unwrap().port()
+            ));
+            for stream in listener.incoming() {
+                drop(stream.unwrap());
+            }
+        }
+        "server" => {
+            let host: Ipv4Addr = env::var("HOST").unwrap().parse().unwrap();
+            let port: u16 = env::var("LEGACY_PORT")
+                .or_else(|_| env::var("PORT"))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let socket = env::var("LAZY_SOCKET").unwrap();
+            if env::var_os("IGNORE_TERM").is_some() {
+                // SAFETY: setting SIGTERM to SIG_IGN installs no custom handler.
+                unsafe { signal(Signal::SIGTERM, SigHandler::SigIgn).unwrap() };
+            }
+            let mut descendant = if env::var_os("DESCENDANT").is_some() {
+                Some(
+                    Command::new(env::current_exe().unwrap())
+                        .args(["--exact", "fixture_entry", "--nocapture"])
+                        .env("LAYZD_FIXTURE", "descendant")
+                        .stdin(Stdio::null())
+                        .spawn()
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
+            fs::write(dir.join("pid"), process::id().to_string()).unwrap();
+            event(format!("ipc {socket}"));
+            event(format!("start {} {port}", process::id()));
+            if env::var_os("CRASH").is_some() {
+                process::exit(23);
+            }
+            if env::var_os("START_GATE").is_some() {
+                gate("start-release");
+            }
+            let listener = TcpListener::bind((host, port)).unwrap();
+            event(format!("ready {port}"));
+            for stream in listener.incoming() {
+                thread::spawn(move || echo(stream.unwrap()));
+                if let Some(child) = &mut descendant {
+                    let _ = child.try_wait();
+                }
+            }
+        }
+        _ => panic!("unknown fixture mode"),
+    }
+}
+
+fn echo(mut stream: TcpStream) {
+    let mut buf = [0; 8192];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => {
+                let _ = stream.write_all(b"EOF");
+                return;
+            }
+            Ok(count) => {
+                if stream.write_all(&buf[..count]).is_err() {
+                    return;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
+}

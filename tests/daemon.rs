@@ -1,0 +1,23 @@
+mod common;
+#[path = "cases/concurrency.rs"]
+mod concurrency;
+#[path = "cases/config.rs"]
+mod config;
+#[path = "cases/lifecycle.rs"]
+mod lifecycle;
+#[path = "cases/shutdown.rs"]
+mod shutdown;
+
+#[test]
+fn fixture_entry() {
+    if let Some(mode) = std::env::var_os("LAYZD_FIXTURE") {
+        common::fixture::run(mode.to_str().unwrap());
+    }
+}
+
+#[test]
+fn fixture_stop() {
+    if std::env::var_os("LAYZD_FIXTURE").is_some() {
+        common::fixture::run("stop");
+    }
+}

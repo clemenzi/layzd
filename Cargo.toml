@@ -1,0 +1,19 @@
+[package]
+name = "layzd"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+
+[dependencies]
+nix = { version = "0.31.3", features = ["process", "signal"] }
+serde = { version = "1.0.228", features = ["derive"] }
+socket2 = "0.6.5"
+tempfile = "3.27.0"
+tokio = { version = "1.53.1", features = ["rt", "net", "io-util", "process", "signal", "time", "sync", "macros"] }
+toml = "1.1.5"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,227 @@
+use serde::Deserialize;
+use std::{
+    collections::{BTreeMap, HashSet},
+    env, fs,
+    io::{self, ErrorKind},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::PathBuf,
+    time::Duration,
+};
+
+pub const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
+const MAX_SECONDS: u64 = 365 * 24 * 60 * 60;
+
+#[derive(Debug)]
+pub struct Service {
+    pub name: String,
+    pub listen: SocketAddr,
+    pub target: Option<u16>,
+    pub command: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub env: BTreeMap<String, String>,
+    pub stop: Option<Vec<String>>,
+    pub idle: Duration,
+    pub startup_timeout: Duration,
+    pub stop_timeout: Duration,
+    pub max_connections: usize,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    port: Option<u16>,
+    command: Option<Vec<String>>,
+    bind: Option<IpAddr>,
+    target: Option<u16>,
+    cwd: Option<PathBuf>,
+    env: Option<BTreeMap<String, String>>,
+    stop: Option<Vec<String>>,
+    idle: Option<u64>,
+    startup_timeout: Option<u64>,
+    stop_timeout: Option<u64>,
+    max_connections: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    #[serde(default)]
+    defaults: Settings,
+    services: BTreeMap<String, Settings>,
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(ErrorKind::InvalidInput, message.into())
+}
+
+pub fn load() -> io::Result<Vec<Service>> {
+    let dir = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .ok_or_else(|| invalid("HOME is unset and XDG_CONFIG_HOME is not absolute"))?;
+    let path = dir.join("lazy/services.toml");
+    let data = fs::read_to_string(&path)
+        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))?;
+    parse(&data).map_err(|error| invalid(format!("{}: {error}", path.display())))
+}
+
+fn parse(data: &str) -> io::Result<Vec<Service>> {
+    let File { defaults, services } = toml::from_str(data).map_err(|error| {
+        let line = error.span().map_or(1, |span| {
+            data.as_bytes()[..span.start].split(|&b| b == b'\n').count()
+        });
+        // Deserializer diagnostics can interpolate raw values, including env
+        // entries. Report the failure category and location without them.
+        let message = error.message();
+        let kind = [
+            "unknown field",
+            "missing field",
+            "duplicate key",
+            "invalid type",
+            "invalid value",
+        ]
+        .into_iter()
+        .find(|kind| message.starts_with(kind))
+        .unwrap_or("syntax or field value");
+        invalid(format!("invalid TOML configuration on line {line}: {kind}"))
+    })?;
+    if defaults.port.is_some() || defaults.command.is_some() {
+        return Err(invalid("port and command belong in a service table"));
+    }
+    defaults
+        .validate()
+        .map_err(|error| invalid(format!("defaults: {error}")))?;
+    let mut listeners = HashSet::new();
+    let mut targets = HashSet::new();
+    let mut result = Vec::new();
+    for (name, settings) in services {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(invalid(
+                "service names must use ASCII letters, digits, _ or -",
+            ));
+        }
+        let service = settings
+            .resolve(&defaults, &name)
+            .map_err(|error| invalid(format!("{name}: {error}")))?;
+        if !listeners.insert(service.listen) {
+            return Err(invalid(format!(
+                "{name}: duplicate listener {}",
+                service.listen
+            )));
+        }
+        if let Some(target) = service.target
+            && !targets.insert(target)
+        {
+            return Err(invalid(format!("{name}: duplicate target {target}")));
+        }
+        result.push(service);
+    }
+    if let Some(port) = listeners
+        .into_iter()
+        .filter_map(loopback_listener_port)
+        .find(|port| targets.contains(port))
+    {
+        return Err(invalid(format!(
+            "backend target {port} conflicts with a public listener"
+        )));
+    }
+    Ok(result)
+}
+
+impl Settings {
+    fn validate(&self) -> io::Result<()> {
+        if self.port == Some(0) || self.target == Some(0) {
+            return Err(invalid("port and target must be between 1 and 65535"));
+        }
+        if self.max_connections == Some(0) {
+            return Err(invalid("max_connections must be positive"));
+        }
+        for (key, value, min) in [
+            ("idle", self.idle, 0),
+            ("startup_timeout", self.startup_timeout, 1),
+            ("stop_timeout", self.stop_timeout, 1),
+        ] {
+            if value.is_some_and(|seconds| !(min..=MAX_SECONDS).contains(&seconds)) {
+                return Err(invalid(format!(
+                    "{key} must be between {min} and {MAX_SECONDS} seconds"
+                )));
+            }
+        }
+        for (key, command) in [("command", &self.command), ("stop", &self.stop)] {
+            if let Some(args) = command
+                && (args.first().is_none_or(String::is_empty)
+                    || args.iter().any(|arg| arg.contains('\0')))
+            {
+                return Err(invalid(format!(
+                    "{key} needs a nonempty executable and NUL-free arguments"
+                )));
+            }
+        }
+        if self
+            .cwd
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().as_encoded_bytes().contains(&0))
+        {
+            return Err(invalid("cwd must be NUL-free"));
+        }
+        for (key, value) in self.env.iter().flatten() {
+            if matches!(key.as_str(), "PORT" | "HOST" | "LAZY_SOCKET") {
+                return Err(invalid(format!("{key} is reserved")));
+            }
+            if key.is_empty() || key.contains(['=', '\0']) || value.contains('\0') {
+                return Err(invalid("invalid environment entry"));
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve(self, defaults: &Self, name: &str) -> io::Result<Service> {
+        self.validate()?;
+        Ok(Service {
+            name: name.into(),
+            listen: SocketAddr::new(
+                self.bind.or(defaults.bind).unwrap_or(LOOPBACK.into()),
+                self.port.ok_or_else(|| invalid("missing port"))?,
+            ),
+            target: self.target.or(defaults.target),
+            command: self.command.ok_or_else(|| invalid("missing command"))?,
+            cwd: self.cwd.or_else(|| defaults.cwd.clone()),
+            env: self
+                .env
+                .or_else(|| defaults.env.clone())
+                .unwrap_or_default(),
+            stop: self.stop.or_else(|| defaults.stop.clone()),
+            idle: Duration::from_secs(self.idle.or(defaults.idle).unwrap_or(300)),
+            startup_timeout: Duration::from_secs(
+                self.startup_timeout
+                    .or(defaults.startup_timeout)
+                    .unwrap_or(30),
+            ),
+            stop_timeout: Duration::from_secs(
+                self.stop_timeout.or(defaults.stop_timeout).unwrap_or(5),
+            ),
+            max_connections: self
+                .max_connections
+                .or(defaults.max_connections)
+                .unwrap_or(128),
+        })
+    }
+}
+
+pub fn loopback_listener_port(addr: SocketAddr) -> Option<u16> {
+    let overlaps = match addr.ip() {
+        IpAddr::V4(ip) => ip.is_unspecified() || ip == LOOPBACK,
+        IpAddr::V6(ip) => {
+            ip.is_unspecified()
+                || ip
+                    .to_ipv4_mapped()
+                    .is_some_and(|ip| ip.is_unspecified() || ip == LOOPBACK)
+        }
+    };
+    overlaps.then_some(addr.port())
+}
