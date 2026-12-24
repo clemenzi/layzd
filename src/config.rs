@@ -20,6 +20,11 @@ pub struct Service {
     pub cwd: Option<PathBuf>,
     pub env: BTreeMap<String, String>,
     pub stop: Option<Vec<String>>,
+    pub foreground: bool,
+    pub healthcheck: Option<Vec<String>>,
+    pub healthcheck_interval: Duration,
+    pub healthcheck_timeout: Duration,
+    pub healthcheck_retries: usize,
     pub idle: Duration,
     pub startup_timeout: Duration,
     pub stop_timeout: Duration,
@@ -36,6 +41,11 @@ struct Settings {
     cwd: Option<PathBuf>,
     env: Option<BTreeMap<String, String>>,
     stop: Option<Vec<String>>,
+    foreground: Option<bool>,
+    healthcheck: Option<Vec<String>>,
+    healthcheck_interval: Option<u64>,
+    healthcheck_timeout: Option<u64>,
+    healthcheck_retries: Option<usize>,
     idle: Option<u64>,
     startup_timeout: Option<u64>,
     stop_timeout: Option<u64>,
@@ -141,10 +151,15 @@ impl Settings {
         if self.max_connections == Some(0) {
             return Err(invalid("max_connections must be positive"));
         }
+        if self.healthcheck_retries == Some(0) {
+            return Err(invalid("healthcheck_retries must be positive"));
+        }
         for (key, value, min) in [
             ("idle", self.idle, 0),
             ("startup_timeout", self.startup_timeout, 1),
             ("stop_timeout", self.stop_timeout, 1),
+            ("healthcheck_interval", self.healthcheck_interval, 1),
+            ("healthcheck_timeout", self.healthcheck_timeout, 1),
         ] {
             if value.is_some_and(|seconds| !(min..=MAX_SECONDS).contains(&seconds)) {
                 return Err(invalid(format!(
@@ -152,7 +167,11 @@ impl Settings {
                 )));
             }
         }
-        for (key, command) in [("command", &self.command), ("stop", &self.stop)] {
+        for (key, command) in [
+            ("command", &self.command),
+            ("stop", &self.stop),
+            ("healthcheck", &self.healthcheck),
+        ] {
             if let Some(args) = command
                 && (args.first().is_none_or(String::is_empty)
                     || args.iter().any(|arg| arg.contains('\0')))
@@ -182,6 +201,11 @@ impl Settings {
 
     fn resolve(self, defaults: &Self, name: &str) -> io::Result<Service> {
         self.validate()?;
+        let foreground = self.foreground.or(defaults.foreground).unwrap_or(true);
+        let stop = self.stop.or_else(|| defaults.stop.clone());
+        if !foreground && stop.is_none() {
+            return Err(invalid("foreground = false requires a stop command"));
+        }
         Ok(Service {
             name: name.into(),
             listen: SocketAddr::new(
@@ -195,7 +219,23 @@ impl Settings {
                 .env
                 .or_else(|| defaults.env.clone())
                 .unwrap_or_default(),
-            stop: self.stop.or_else(|| defaults.stop.clone()),
+            stop,
+            foreground,
+            healthcheck: self.healthcheck.or_else(|| defaults.healthcheck.clone()),
+            healthcheck_interval: Duration::from_secs(
+                self.healthcheck_interval
+                    .or(defaults.healthcheck_interval)
+                    .unwrap_or(10),
+            ),
+            healthcheck_timeout: Duration::from_secs(
+                self.healthcheck_timeout
+                    .or(defaults.healthcheck_timeout)
+                    .unwrap_or(2),
+            ),
+            healthcheck_retries: self
+                .healthcheck_retries
+                .or(defaults.healthcheck_retries)
+                .unwrap_or(3),
             idle: Duration::from_secs(self.idle.or(defaults.idle).unwrap_or(300)),
             startup_timeout: Duration::from_secs(
                 self.startup_timeout
@@ -224,4 +264,92 @@ pub fn loopback_listener_port(addr: SocketAddr) -> Option<u16> {
         }
     };
     overlaps.then_some(addr.port())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn health_settings_default_and_override() {
+        let services = parse(
+            r#"
+            [services.normal]
+            port = 8080
+            command = ["start"]
+        "#,
+        )
+        .unwrap();
+        let normal = &services[0];
+        assert!(normal.foreground);
+        assert!(normal.healthcheck.is_none());
+        assert_eq!(normal.healthcheck_interval, Duration::from_secs(10));
+        assert_eq!(normal.healthcheck_timeout, Duration::from_secs(2));
+        assert_eq!(normal.healthcheck_retries, 3);
+
+        let services = parse(
+            r#"
+            [defaults]
+            foreground = false
+            stop = ["stop"]
+            healthcheck = ["health"]
+            healthcheck_interval = 5
+            healthcheck_timeout = 4
+            healthcheck_retries = 2
+
+            [services.detached]
+            port = 8080
+            command = ["start"]
+
+            [services.foreground]
+            port = 8081
+            command = ["start"]
+            foreground = true
+            healthcheck = ["other"]
+            healthcheck_interval = 6
+            healthcheck_timeout = 3
+            healthcheck_retries = 1
+        "#,
+        )
+        .unwrap();
+        let detached = &services[0];
+        assert!(!detached.foreground);
+        assert_eq!(detached.stop.as_deref().unwrap(), ["stop"]);
+        assert_eq!(detached.healthcheck.as_deref().unwrap(), ["health"]);
+        assert_eq!(detached.healthcheck_interval, Duration::from_secs(5));
+        assert_eq!(detached.healthcheck_timeout, Duration::from_secs(4));
+        assert_eq!(detached.healthcheck_retries, 2);
+        let foreground = &services[1];
+        assert!(foreground.foreground);
+        assert_eq!(foreground.healthcheck.as_deref().unwrap(), ["other"]);
+        assert_eq!(foreground.healthcheck_interval, Duration::from_secs(6));
+        assert_eq!(foreground.healthcheck_timeout, Duration::from_secs(3));
+        assert_eq!(foreground.healthcheck_retries, 1);
+    }
+
+    #[test]
+    fn rejects_invalid_health_settings_and_missing_detached_stop() {
+        for setting in [
+            "foreground = false",
+            "healthcheck = []",
+            r#"healthcheck = [""]"#,
+            "healthcheck_interval = 0",
+            "healthcheck_timeout = 0",
+            "healthcheck_retries = 0",
+        ] {
+            assert!(
+                parse(&format!(
+                    "[services.test]\nport = 80\ncommand = [\"start\"]\n{setting}"
+                ))
+                .is_err(),
+                "{setting}"
+            );
+        }
+        assert!(
+            parse(
+                "[defaults]\nforeground = false\n[services.test]\nport = 80\ncommand = [\"start\"]"
+            )
+            .is_err()
+        );
+    }
 }

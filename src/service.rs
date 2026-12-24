@@ -20,7 +20,8 @@ struct Waiting {
 struct Generation {
     id: u64,
     target: Target,
-    group: Group,
+    group: Option<Group>,
+    helper: Option<Group>,
     ipc: Ipc,
     relays: JoinSet<()>,
 }
@@ -93,10 +94,7 @@ impl Supervisor {
                         generation.relay(client.stream, self.service.startup_timeout);
                     }
                     if let Err(error) = self.running(&mut generation).await {
-                        eprintln!(
-                            "{}: backend exit monitoring failed: {error}",
-                            self.service.name
-                        );
+                        eprintln!("{}: backend monitoring failed: {error}", self.service.name);
                     }
                 }
                 Ok(false) => {}
@@ -143,7 +141,8 @@ impl Supervisor {
         Ok(Generation {
             id: self.generation,
             target,
-            group,
+            group: Some(group),
+            helper: None,
             ipc,
             relays: JoinSet::new(),
         })
@@ -154,29 +153,56 @@ impl Supervisor {
         generation: &mut Generation,
         deadline: Instant,
     ) -> io::Result<bool> {
-        let readiness = proxy::wait_ready(generation.target.port(), deadline);
-        tokio::pin!(readiness);
+        let service = &self.service;
+        let path = generation.ipc.path().to_path_buf();
+        let readiness = proxy::ready(
+            service,
+            generation.target.port(),
+            &path,
+            &mut generation.helper,
+            deadline,
+        );
+        let timeout = sleep_until(deadline);
+        tokio::pin!(readiness, timeout);
         loop {
             tokio::select! {
                 _ = self.shutdown.changed() => {
-                    self.close_listener();
+                    self.listener.take();
+                    self.waiting.clear();
                     return Ok(false);
                 }
-                result = generation.group.wait_exit() => {
+                result = wait_exit(&mut generation.group) => {
                     result?;
-                    return Err(io::Error::other("backend exited before readiness"));
+                    if service.foreground {
+                        return Err(io::Error::other("backend exited before readiness"));
+                    }
+                    let status = generation.group.as_mut().unwrap().reap_launcher().await?;
+                    generation.group.take();
+                    if !status.success() {
+                        return Err(io::Error::other(format!("launcher failed: {status}")));
+                    }
                 }
-                result = &mut readiness => {
+                () = &mut timeout => {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "backend readiness deadline expired"));
+                }
+                result = &mut readiness, if service.foreground || generation.group.is_none() => {
                     result?;
                     if Instant::now() >= deadline {
                         return Err(io::Error::new(io::ErrorKind::TimedOut, "backend readiness deadline expired"));
                     }
-                    if generation.group.exited()? {
+                    if let Some(group) = &generation.group && group.exited()? {
                         return Err(io::Error::other("backend exited before readiness"));
                     }
                     return Ok(true);
                 }
-                result = accept(&self.listener, self.accept_after) => self.enqueue(result),
+                result = accept(&self.listener, self.accept_after) => {
+                    if let Some(stream) = admit(result, self.waiting.len(), service, &mut self.accept_after) {
+                        self.waiting.push_back(Waiting {
+                            stream,
+                            deadline: Instant::now() + service.startup_timeout,
+                        });
+                    }
+                }
                 () = generation.ipc.next() => {
                     if let Some((reply, accepted)) = generation.ipc.apply(false) {
                         let _ = reply.send(accepted);
@@ -188,22 +214,29 @@ impl Supervisor {
 
     async fn running(&mut self, generation: &mut Generation) -> io::Result<()> {
         let mut idle = None;
+        let service = &self.service;
+        let port = generation.target.port();
+        let path = generation.ipc.path().to_path_buf();
+        let health = proxy::monitor(service, port, &path, &mut generation.helper);
+        tokio::pin!(health);
         loop {
             let quiescent = generation.relays.is_empty() && !generation.ipc.is_busy();
             update_idle(&mut idle, quiescent, self.service.idle);
             tokio::select! {
                 _ = self.shutdown.changed() => {
-                    self.close_listener();
+                    self.listener.take();
+                    self.waiting.clear();
                     return Ok(());
                 }
-                result = generation.group.wait_exit() => {
+                result = wait_exit(&mut generation.group) => {
                     result?;
                     eprintln!("{}: generation {} exited while running", self.service.name, generation.id);
                     return Ok(());
                 }
+                result = &mut health => return result,
                 result = accept(&self.listener, self.accept_after) => {
-                    if let Some(stream) = self.admit(result, generation.relays.len()) {
-                        generation.relay(stream, self.service.startup_timeout);
+                    if let Some(stream) = admit(result, generation.relays.len(), service, &mut self.accept_after) {
+                        generation.relays.spawn(proxy::relay(stream, port, service.startup_timeout));
                     }
                 }
                 Some(_) = generation.relays.join_next() => {}
@@ -233,12 +266,17 @@ impl Supervisor {
         let path = generation.ipc.path().to_path_buf();
         let result = {
             let service = &self.service;
-            let stop = process::stop(
-                &mut generation.group,
-                service,
-                generation.target.port(),
-                &path,
-            );
+            let stop = async {
+                let health_cleanup = process::cancel(&mut generation.helper).await;
+                process::stop(
+                    &mut generation.group,
+                    service,
+                    generation.target.port(),
+                    &path,
+                )
+                .await?;
+                health_cleanup
+            };
             // The stop future borrows config; admission and shutdown here only
             // mutate the listener, deadlines and waiting queue.
             tokio::pin!(stop);
@@ -268,13 +306,13 @@ impl Supervisor {
             }
         };
         let ipc = generation.ipc.close().await;
-        if result.is_err() {
+        if result.is_err() || ipc.is_err() {
             generation.target.keep_reserved();
         }
-        let status = result?;
+        result?;
         ipc?;
         eprintln!(
-            "{}: stopped generation {} ({status})",
+            "{}: stopped generation {}",
             self.service.name, generation.id
         );
         Ok(())
@@ -355,5 +393,12 @@ fn expire_waiting(waiting: &mut VecDeque<Waiting>) {
     let now = Instant::now();
     while waiting.front().is_some_and(|client| client.deadline <= now) {
         waiting.pop_front();
+    }
+}
+
+async fn wait_exit(group: &mut Option<Group>) -> io::Result<()> {
+    match group {
+        Some(group) => group.wait_exit().await,
+        None => pending().await,
     }
 }
