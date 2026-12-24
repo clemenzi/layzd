@@ -38,11 +38,7 @@ Each service has a `[services.name]` table and requires `port` and `command`. Na
 | `cwd` | daemon working directory | Working directory for start and stop |
 | `env` | `{}` | Values overriding the inherited environment |
 | `stop` | `SIGTERM` to group | Array containing executable and arguments to stop the service. Required for detached services |
-| `foreground` | `true` | Whether the start command runs for the lifetime of the backend |
-| `healthcheck` | TCP | Optional command argument array for application-level readiness and health |
-| `healthcheck_interval` | 10 | Seconds between runtime health checks |
-| `healthcheck_timeout` | 2 | Maximum seconds for an individual health check |
-| `healthcheck_retries` | 3 | Consecutive runtime failures before stopping an unhealthy service |
+| `foreground` | `true` | Set to `false` for a launcher that starts an independently managed backend and exits |
 | `idle` | 300 | Seconds without clients or IPC locks. `0` stops the service as soon as it becomes idle |
 | `startup_timeout` | 30 | Seconds allowed for startup and readiness. A connection queued during shutdown has its own wait with the same limit |
 | `stop_timeout` | 5 | Seconds allowed for graceful shutdown, possibly followed by a short cleanup wait |
@@ -50,28 +46,16 @@ Each service has a `[services.name]` table and requires `port` and `command`. Na
 
 Durations are integers limited to one year. Timeouts must be positive. All public listeners must open before traffic is accepted. Explicit targets must be distinct and compatible with public listeners. Commands run directly with stdin closed and stdout/stderr inherited. Declare a shell explicitly to use one, as in the example.
 
-The daemon sets `PORT`, `HOST` and `LAZY_SOCKET` for each generation; these names are reserved in `env`. With a dynamic port, the service must use `HOST` and `PORT`. A legacy server can use the fixed target directly. Foreground backends must keep their processes in the assigned Unix group.
-
-For independently managed services, set `foreground = false` and supply a stop command. The launcher must exit successfully within the startup deadline. Its exit does not establish backend readiness. The explicit stop command must also handle partially started services and return success when stopped, since the launcher PID cannot manage the external service.
-
-The detached Docker PostgreSQL example assumes the container already exists, the engine is running, and the port is published only on `127.0.0.1:15432`. Previously, `docker start -a` kept the launcher attached for foreground supervision. Detached mode supports `docker start` with `docker stop` and an optional `pg_isready` check.
-
-Health check commands run directly with the generation's working directory, environment, `HOST`, `PORT` and `LAZY_SOCKET`. They must avoid BUSY locks and use the private backend address. For HTTP application readiness, for example:
-
-```toml
-healthcheck = ["sh", "-c", 'curl -fsS "http://$HOST:$PORT/health"']
-```
-
-All health check durations and retry counts must be positive.
+The daemon sets `PORT`, `HOST` and `LAZY_SOCKET` for each generation; these names are reserved in `env`. With a dynamic port, the service must use `HOST` and `PORT`. A legacy server can use the fixed target directly. Foreground backends must keep their processes in the assigned Unix group. For independently managed services, set `foreground = false` and provide an explicit stop command that also handles partially started services. The launcher must exit successfully and the private TCP port must become reachable within the startup deadline. The Docker PostgreSQL example assumes the container already exists, the engine is running, and the port is published only on `127.0.0.1:15432`. Use `docker start` with detached mode and `docker stop` to stop the container.
 
 ## Relay and lifecycle
 
-- During cold start, admitted clients wait on their TCP streams. The daemon leaves data in kernel buffers and retries the private connection with backoff until the deadline. The backend sees a readiness connection without payload. TCP readiness only means the port accepts connections. When configured, a custom health check must also succeed. Launcher completion and both readiness checks share the startup deadline.
-- During runtime, native TCP checks or the configured health command probe the private backend at the configured interval. Success resets the failure count. Sustained failures trigger cleanup and the next generation starts only on demand. Health checks do not count as clients or reset the idle deadline. No health checks run while stopped.
+- During cold start, admitted clients wait on their TCP streams. The daemon leaves data in kernel buffers and retries the private connection with backoff until the deadline. The backend sees a readiness connection without payload. TCP readiness only means the port accepts connections.
+- Detached services are checked directly on their private TCP port every 10 seconds, with a 2-second timeout. Three consecutive failures trigger cleanup. Checks do not count as client activity or run while stopped.
 - The relay forwards bytes in both directions, preserving backpressure and half-close. The backend sees the local daemon as its peer. TLS and other protocols pass through the TCP stream unchanged. An open keep-alive session keeps the service running. Client timeouts may expire before readiness.
 - The idle timer starts when the last client and IPC lock close. A new client or BUSY lock cancels it. During shutdown, newly admitted clients wait within the configured limit. The next generation can start once the previous one has been cleaned up.
 - The daemon checks the port before spawning. For a dynamic target it releases the temporary bind before the child opens the port, so another process could occupy it. Even with a fixed target, readiness only checks port reachability. This model requires a trusted local host. An existing backend prevents spawning.
-- Normal shutdown sends `SIGTERM` to the group and uses `SIGKILL` if the leader exceeds the deadline. It may use `SIGKILL` on remaining members before reaping the leader. A custom stop must succeed and, for foreground mode, the managed process must exit within the deadline. Detached stop requires a successful stop command and confirmation that the backend listener is gone. Failed health checks alone cannot confirm shutdown. If cleanup remains uncertain, the service rejects new connections until operator intervention and daemon restart. Processes that leave the group or external services require an appropriate custom stop.
+- Normal shutdown sends `SIGTERM` to the group and uses `SIGKILL` if the leader exceeds the deadline. It may use `SIGKILL` on remaining members before reaping the leader. A custom stop must succeed and the foreground process must exit within the deadline. For detached services, Layzd runs the explicit stop command and verifies that the private listener is gone. If cleanup remains uncertain, the service rejects new connections until operator intervention and daemon restart. Processes that leave the group or external services require an appropriate custom stop.
 - After `SIGKILL` or a daemon crash, backends or IPC sockets may survive. The new instance reports an occupied backend port when the service is requested. For remote operation the host must remain awake and reachable.
 
 ## Background work with BUSY and IDLE

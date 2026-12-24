@@ -7,7 +7,6 @@ use std::{
     env, fs,
     io::{self, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
-    os::unix::process::CommandExt,
     path::PathBuf,
     process::{self, Command, Stdio},
     thread,
@@ -25,35 +24,6 @@ pub fn run(mode: &str) {
     };
     let gate = |name| wait(|| dir.join(name).exists().then_some(()));
     match mode {
-        "launcher" => {
-            event("launcher called".into());
-            let _child = Command::new(env::current_exe().unwrap())
-                .args(["--exact", "fixture_entry", "--nocapture"])
-                .env("LAYZD_FIXTURE", "server")
-                .process_group(0)
-                .stdin(Stdio::null())
-                .spawn()
-                .unwrap();
-            wait(|| dir.join("pid").exists().then_some(()));
-            if env::var_os("LAUNCH_HANG").is_some() {
-                thread::sleep(std::time::Duration::from_secs(60));
-            }
-            if env::var_os("LAUNCH_FAIL").is_some() {
-                process::exit(13);
-            }
-            // The launched server has its own process group and remains alive.
-            process::exit(0);
-        }
-        "health" => {
-            event(format!("health {}", process::id()));
-            if dir.join("health-hang").exists() {
-                thread::sleep(std::time::Duration::from_secs(60));
-            }
-            if dir.join("healthy").exists() {
-                process::exit(0);
-            }
-            process::exit(17);
-        }
         "stop" => {
             event("stop called".into());
             if env::var_os("STOP_FAIL").is_some() {
@@ -67,7 +37,7 @@ pub fn run(mode: &str) {
                     .unwrap()
                     .parse()
                     .unwrap();
-                // The fixture owns the recorded backend process.
+                // The leader remains unreaped until this helper finishes.
                 let _ = kill(Pid::from_raw(pid), Signal::SIGTERM);
             }
         }

@@ -160,8 +160,7 @@ impl Group {
         Ok(())
     }
 
-    pub async fn reap_launcher(&mut self) -> io::Result<ExitStatus> {
-        self.wait_exit().await?;
+    pub async fn reap(&mut self) -> io::Result<ExitStatus> {
         self.child.wait().await
     }
 
@@ -229,54 +228,18 @@ fn darwin_group_exited(leader: Pid) -> bool {
         })
 }
 
-// Keep the helper in the caller's slot so dropping the execution future
-// (on idle, shutdown or process exit) leaves a handle for explicit cleanup.
-pub async fn execute(
-    helper: &mut Option<Group>,
-    service: &Service,
-    args: &[String],
-    target: u16,
-    ipc: &Path,
-    deadline: Instant,
-) -> io::Result<()> {
-    *helper = Some(Group::spawn(service, args, target, ipc)?);
-    let group = helper.as_mut().unwrap();
-    let exited = timeout_at(deadline, group.wait_exit()).await;
-    let status = group.kill_and_reap(Instant::now() + CLEANUP_TIMEOUT).await;
-    // A reaped group must never be signalled again.
-    if status.is_ok() {
-        helper.take();
-    }
-    let status = status?;
-    exited.map_err(|_| io::Error::other("command timed out"))??;
-    if !status.success() {
-        return Err(io::Error::other(format!("command failed: {status}")));
-    }
-    Ok(())
-}
-
-pub async fn cancel(helper: &mut Option<Group>) -> io::Result<()> {
-    if let Some(mut group) = helper.take() {
-        group
-            .kill_and_reap(Instant::now() + CLEANUP_TIMEOUT)
-            .await?;
-    }
-    Ok(())
-}
-
 pub async fn stop(
     group: &mut Option<Group>,
     service: &Service,
     target: u16,
     ipc: &Path,
 ) -> io::Result<()> {
-    // A detached launcher may still be running after interrupted startup.
-    // Cancel it before invoking stop, so it cannot start the backend later.
-    let launcher = if service.foreground {
-        Ok(())
-    } else if let Some(mut launcher) = group.take() {
+    // Cancel an interrupted launcher before stopping the external service.
+    let launcher = if !service.foreground
+        && let Some(mut launcher) = group.take()
+    {
         match launcher.exited() {
-            Ok(true) => launcher.reap_launcher().await.map(|_| ()),
+            Ok(true) => launcher.reap().await.map(|_| ()),
             Ok(false) => launcher
                 .kill_and_reap(Instant::now() + CLEANUP_TIMEOUT)
                 .await
@@ -288,26 +251,7 @@ pub async fn stop(
     };
     let deadline = Instant::now() + service.stop_timeout;
     let orderly = if let Some(args) = &service.stop {
-        let mut helper = None;
-        let result = execute(&mut helper, service, args, target, ipc, deadline).await;
-        let cleanup = cancel(&mut helper).await;
-        match (result, cleanup) {
-            (Ok(()), Ok(())) => {
-                if let Some(group) = group.as_mut() {
-                    timeout_at(deadline, group.wait_exit())
-                        .await
-                        .map_err(|_| {
-                            io::Error::other("managed process still alive after stop command")
-                        })
-                        .and_then(|result| result)
-                } else {
-                    Ok(())
-                }
-            }
-            (Err(error), _) | (_, Err(error)) => {
-                Err(io::Error::other(format!("stop command failed: {error}")))
-            }
-        }
+        custom_stop(args, group.as_mut(), service, target, ipc, deadline).await
     } else {
         let group = group.as_mut().unwrap();
         match group.signal(Signal::SIGTERM) {
@@ -322,11 +266,16 @@ pub async fn stop(
         }
     };
 
-    let reaped = cancel(group).await;
+    let cleanup = Instant::now() + CLEANUP_TIMEOUT;
+    // Even when orderly stop fails, clean up the owned group. A custom stop
+    // can manage external resources, so its failure persists after reaping.
+    let reaped = match group {
+        Some(group) => group.kill_and_reap(cleanup).await.map(|_| ()),
+        None => Ok(()),
+    };
     launcher?;
     orderly?;
     reaped?;
-    let cleanup = Instant::now() + CLEANUP_TIMEOUT;
     loop {
         // TIME_WAIT can prevent binding after a clean stop. Check for an
         // actual listener here, and keep the stricter bind check before spawn.
@@ -345,4 +294,29 @@ pub async fn stop(
             }
         }
     }
+}
+
+async fn custom_stop(
+    args: &[String],
+    group: Option<&mut Group>,
+    service: &Service,
+    target: u16,
+    ipc: &Path,
+    deadline: Instant,
+) -> io::Result<()> {
+    let mut helper = Group::spawn(service, args, target, ipc)
+        .map_err(|error| io::Error::other(format!("could not spawn stop command: {error}")))?;
+    let exited = timeout_at(deadline, helper.wait_exit()).await;
+    let status = helper.kill_and_reap(Instant::now() + CLEANUP_TIMEOUT).await;
+    exited.map_err(|_| io::Error::other("stop command timed out"))??;
+    let status = status?;
+    if !status.success() {
+        return Err(io::Error::other(format!("stop command failed: {status}")));
+    }
+    if let Some(group) = group {
+        timeout_at(deadline, group.wait_exit())
+            .await
+            .map_err(|_| io::Error::other("managed process still alive after stop command"))??;
+    }
+    Ok(())
 }
