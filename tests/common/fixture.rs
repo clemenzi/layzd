@@ -21,7 +21,9 @@ pub fn run(mode: &str) {
             .create(true)
             .open(dir.join("events"))
             .unwrap();
-        writeln!(file, "{line}").unwrap();
+        // Each event is appended in one write so concurrent fixture processes
+        // cannot interleave the event text and newline.
+        file.write_all(format!("{line}\n").as_bytes()).unwrap();
     };
     let gate = |name| wait(|| dir.join(name).exists().then_some(()));
     match mode {
