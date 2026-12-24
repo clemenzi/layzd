@@ -1,29 +1,20 @@
 use crate::process::backend;
-use std::{io, time::Duration};
+use std::time::Duration;
 use tokio::{
     io::copy_bidirectional,
     net::TcpStream,
-    time::{Instant, sleep, timeout, timeout_at},
+    time::{sleep, timeout},
 };
 
-pub async fn wait_ready(port: u16, deadline: Instant) -> io::Result<()> {
-    timeout_at(deadline, async {
-        let mut delay = Duration::from_millis(10);
-        loop {
-            if TcpStream::connect(backend(port)).await.is_ok() {
-                return;
-            }
-            sleep(delay).await;
-            delay = (delay * 2).min(Duration::from_millis(250));
+pub async fn wait_ready(port: u16) {
+    let mut delay = Duration::from_millis(10);
+    loop {
+        if TcpStream::connect(backend(port)).await.is_ok() {
+            return;
         }
-    })
-    .await
-    .map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            "backend readiness deadline expired",
-        )
-    })
+        sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_millis(250));
+    }
 }
 
 // Detached services have no process exit to monitor.

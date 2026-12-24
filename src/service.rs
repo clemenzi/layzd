@@ -154,8 +154,9 @@ impl Supervisor {
         generation: &mut Generation,
         deadline: Instant,
     ) -> io::Result<bool> {
-        let readiness = proxy::wait_ready(generation.target.port(), deadline);
-        tokio::pin!(readiness);
+        let readiness = proxy::wait_ready(generation.target.port());
+        let timeout = sleep_until(deadline);
+        tokio::pin!(readiness, timeout);
         loop {
             tokio::select! {
                 _ = self.shutdown.changed() => {
@@ -173,11 +174,10 @@ impl Supervisor {
                         return Err(io::Error::other(format!("launcher failed: {status}")));
                     }
                 }
-                () = sleep_until(deadline), if !self.service.foreground && generation.group.is_some() => {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "launcher deadline expired"));
+                () = &mut timeout => {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "backend readiness deadline expired"));
                 }
-                result = &mut readiness, if self.service.foreground || generation.group.is_none() => {
-                    result?;
+                () = &mut readiness, if self.service.foreground || generation.group.is_none() => {
                     if Instant::now() >= deadline {
                         return Err(io::Error::new(io::ErrorKind::TimedOut, "backend readiness deadline expired"));
                     }
