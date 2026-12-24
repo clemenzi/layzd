@@ -4,6 +4,10 @@ idle = 300
 startup_timeout = 30
 stop_timeout = 5
 max_connections = 128
+foreground = true
+healthcheck_interval = 10
+healthcheck_timeout = 2
+healthcheck_retries = 3
 
 # Uses HOST and PORT. Set cwd to the real project directory.
 [services.cinema]
@@ -27,6 +31,7 @@ port = 5432
 target = 15432
 foreground = false
 command = ["docker", "start", "postgres"]
+healthcheck = ["docker", "exec", "postgres", "pg_isready"]
 stop = ["docker", "stop", "-t", "5", "postgres"]
 stop_timeout = 15
 idle = 600

@@ -1,12 +1,15 @@
-use crate::process::backend;
-use std::time::Duration;
+use crate::{
+    config::Service,
+    process::{self, Group, backend},
+};
+use std::{io, path::Path, time::Duration};
 use tokio::{
     io::copy_bidirectional,
     net::TcpStream,
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout, timeout_at},
 };
 
-pub async fn wait_ready(port: u16) {
+async fn wait_ready(port: u16) {
     let mut delay = Duration::from_millis(10);
     loop {
         if TcpStream::connect(backend(port)).await.is_ok() {
@@ -17,14 +20,71 @@ pub async fn wait_ready(port: u16) {
     }
 }
 
-// Detached services have no process exit to monitor.
-pub async fn monitor(port: u16) {
+async fn probe(
+    service: &Service,
+    port: u16,
+    ipc: &Path,
+    helper: &mut Option<Group>,
+    deadline: Instant,
+) -> io::Result<()> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "health check deadline expired",
+        ));
+    }
+    let deadline = deadline.min(now + service.healthcheck_timeout);
+    if let Some(args) = &service.healthcheck {
+        process::execute(helper, service, args, port, ipc, deadline).await
+    } else {
+        timeout_at(deadline, TcpStream::connect(backend(port))).await??;
+        Ok(())
+    }
+}
+
+pub async fn ready(
+    service: &Service,
+    port: u16,
+    ipc: &Path,
+    helper: &mut Option<Group>,
+    deadline: Instant,
+) -> io::Result<()> {
+    loop {
+        wait_ready(port).await;
+        if service.healthcheck.is_none() {
+            return Ok(());
+        }
+        let result = probe(service, port, ipc, helper, deadline).await;
+        if result.is_ok() || helper.is_some() {
+            return result;
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
+}
+
+pub async fn monitor(
+    service: &Service,
+    port: u16,
+    ipc: &Path,
+    helper: &mut Option<Group>,
+) -> io::Result<()> {
     let mut failures = 0;
-    while failures < 3 {
-        sleep(Duration::from_secs(10)).await;
-        match timeout(Duration::from_secs(2), TcpStream::connect(backend(port))).await {
-            Ok(Ok(_)) => failures = 0,
-            _ => failures += 1,
+    loop {
+        sleep(service.healthcheck_interval).await;
+        let deadline = Instant::now() + service.healthcheck_timeout;
+        match probe(service, port, ipc, helper, deadline).await {
+            Ok(()) => failures = 0,
+            Err(error) => {
+                failures += 1;
+                eprintln!(
+                    "{}: health check failed ({failures}/{}): {error}",
+                    service.name, service.healthcheck_retries
+                );
+                if helper.is_some() || failures >= service.healthcheck_retries {
+                    return Err(io::Error::other("backend unhealthy"));
+                }
+            }
         }
     }
 }
