@@ -44,6 +44,9 @@ The web service inherits the timeouts. Its explicit environment map contains onl
 | `idle` | 300 | Seconds without clients or IPC locks. Zero stops immediately when idle |
 | `startup_timeout` | 30 | Seconds for startup and readiness, also used for connections waiting during shutdown and relay connection attempts |
 | `stop_timeout` | 5 | Seconds for graceful shutdown, plus possible cleanup time |
+| `failure_cooldown` | 0 | Initial cooldown in seconds after a failed startup or unexpected backend failure. Zero disables cooldown |
+| `failure_cooldown_max` | 60 | Maximum cooldown in seconds |
+| `failure_cooldown_reset` | 30 | Seconds of running after readiness required to reset failure backoff |
 | `max_connections` | 128 | Maximum waiting or relayed clients per service |
 
 ## Command execution
@@ -65,7 +68,7 @@ A backend using dynamic ports must bind to the supplied `HOST` and `PORT`. A fix
 - Unknown fields, malformed TOML and missing mandatory fields cause startup to fail. TOML errors report the line and category without including raw values.
 - Only literal IP addresses are accepted for `bind`.
 - Public listener addresses must be unique, fixed targets must be distinct, and fixed targets cannot overlap public listeners that bind IPv4 loopback or a compatible wildcard address. All public sockets must bind successfully before traffic is accepted.
-- Durations are integer seconds, bounded by 31,536,000 (365 days). Only `idle` accepts zero.
+- Durations are integer seconds, bounded by 31,536,000 (365 days). Only `idle` and `failure_cooldown` accept zero. The initial `failure_cooldown` must be at most `failure_cooldown_max`.
 - `max_connections` and `healthcheck_retries` must be positive integers.
 - Commands require a nonempty executable and NUL-free arguments. Working directories must be NUL-free.
 - Environment keys must be nonempty and contain neither an equals sign nor a NUL. Values must be strings without NUL characters. `PORT`, `HOST` and `LAZY_SOCKET` are reserved.

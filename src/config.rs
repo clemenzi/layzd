@@ -28,6 +28,9 @@ pub struct Service {
     pub idle: Duration,
     pub startup_timeout: Duration,
     pub stop_timeout: Duration,
+    pub failure_cooldown: Duration,
+    pub failure_cooldown_max: Duration,
+    pub failure_cooldown_reset: Duration,
     pub max_connections: usize,
 }
 
@@ -49,6 +52,9 @@ struct Settings {
     idle: Option<u64>,
     startup_timeout: Option<u64>,
     stop_timeout: Option<u64>,
+    failure_cooldown: Option<u64>,
+    failure_cooldown_max: Option<u64>,
+    failure_cooldown_reset: Option<u64>,
     max_connections: Option<usize>,
 }
 
@@ -158,6 +164,9 @@ impl Settings {
             ("idle", self.idle, 0),
             ("startup_timeout", self.startup_timeout, 1),
             ("stop_timeout", self.stop_timeout, 1),
+            ("failure_cooldown", self.failure_cooldown, 0),
+            ("failure_cooldown_max", self.failure_cooldown_max, 1),
+            ("failure_cooldown_reset", self.failure_cooldown_reset, 1),
             ("healthcheck_interval", self.healthcheck_interval, 1),
             ("healthcheck_timeout", self.healthcheck_timeout, 1),
         ] {
@@ -206,6 +215,19 @@ impl Settings {
         if !foreground && stop.is_none() {
             return Err(invalid("foreground = false requires a stop command"));
         }
+        let failure_cooldown = self
+            .failure_cooldown
+            .or(defaults.failure_cooldown)
+            .unwrap_or(0);
+        let failure_cooldown_max = self
+            .failure_cooldown_max
+            .or(defaults.failure_cooldown_max)
+            .unwrap_or(60);
+        if failure_cooldown > failure_cooldown_max {
+            return Err(invalid(
+                "failure_cooldown must not exceed failure_cooldown_max",
+            ));
+        }
         Ok(Service {
             name: name.into(),
             listen: SocketAddr::new(
@@ -244,6 +266,13 @@ impl Settings {
             ),
             stop_timeout: Duration::from_secs(
                 self.stop_timeout.or(defaults.stop_timeout).unwrap_or(5),
+            ),
+            failure_cooldown: Duration::from_secs(failure_cooldown),
+            failure_cooldown_max: Duration::from_secs(failure_cooldown_max),
+            failure_cooldown_reset: Duration::from_secs(
+                self.failure_cooldown_reset
+                    .or(defaults.failure_cooldown_reset)
+                    .unwrap_or(30),
             ),
             max_connections: self
                 .max_connections
@@ -325,6 +354,38 @@ mod tests {
         assert_eq!(foreground.healthcheck_interval, Duration::from_secs(6));
         assert_eq!(foreground.healthcheck_timeout, Duration::from_secs(3));
         assert_eq!(foreground.healthcheck_retries, 1);
+    }
+
+    #[test]
+    fn failure_cooldown_defaults_and_overrides() {
+        let services = parse("[services.test]\nport = 80\ncommand = [\"start\"]").unwrap();
+        assert_eq!(services[0].failure_cooldown, Duration::ZERO);
+        assert_eq!(services[0].failure_cooldown_max, Duration::from_secs(60));
+        assert_eq!(services[0].failure_cooldown_reset, Duration::from_secs(30));
+
+        let services = parse(
+            r#"
+            [defaults]
+            failure_cooldown = 5
+            failure_cooldown_max = 20
+            failure_cooldown_reset = 15
+
+            [services.disabled]
+            port = 8080
+            command = ["start"]
+            failure_cooldown = 0
+
+            [services.enabled]
+            port = 8081
+            command = ["start"]
+            failure_cooldown_max = 10
+        "#,
+        )
+        .unwrap();
+        assert_eq!(services[0].failure_cooldown, Duration::ZERO);
+        assert_eq!(services[1].failure_cooldown, Duration::from_secs(5));
+        assert_eq!(services[1].failure_cooldown_max, Duration::from_secs(10));
+        assert_eq!(services[1].failure_cooldown_reset, Duration::from_secs(15));
     }
 
     #[test]

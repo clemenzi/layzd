@@ -8,6 +8,10 @@ foreground = true
 healthcheck_interval = 10
 healthcheck_timeout = 2
 healthcheck_retries = 3
+# Set to a positive number of seconds to enable exponential failure cooldown.
+failure_cooldown = 0
+failure_cooldown_max = 60
+failure_cooldown_reset = 30
 
 # Uses HOST and PORT. Set cwd to the real project directory.
 [services.cinema]

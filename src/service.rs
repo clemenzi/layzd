@@ -33,6 +33,11 @@ impl Generation {
     }
 }
 
+enum RunEnd {
+    Normal,
+    UnexpectedExit,
+}
+
 pub struct Supervisor {
     service: Service,
     listener: Option<TcpListener>,
@@ -41,6 +46,8 @@ pub struct Supervisor {
     waiting: VecDeque<Waiting>,
     generation: u64,
     accept_after: Instant,
+    failure_delay: Duration,
+    cooldown_until: Option<Instant>,
 }
 
 impl Supervisor {
@@ -58,6 +65,8 @@ impl Supervisor {
             waiting: VecDeque::new(),
             generation: 0,
             accept_after: Instant::now(),
+            failure_delay: Duration::ZERO,
+            cooldown_until: None,
         }
     }
 
@@ -66,6 +75,12 @@ impl Supervisor {
             expire_waiting(&mut self.waiting);
             if self.listener.is_none() || self.shutdown.has_changed().unwrap_or(true) {
                 return Ok(());
+            }
+            // COOLDOWN. Reject demand until the deadline, then wait for fresh demand.
+            if let Some(deadline) = self.cooldown_until {
+                self.reject_during_cooldown(deadline).await;
+                self.cooldown_until = None;
+                continue;
             }
             // STOPPED. No deadline or background task until demand arrives.
             if self.waiting.is_empty() {
@@ -82,32 +97,45 @@ impl Supervisor {
                 Err(error) => {
                     eprintln!("{}: could not start backend: {error}", self.service.name);
                     self.waiting.clear();
+                    self.record_failure();
                     continue;
                 }
             };
 
             // STARTING and RUNNING share only this generation's resources.
             // Completion from its relays or IPC peers cannot reach the next one.
-            match self.starting(&mut generation, startup_deadline).await {
+            let failed = match self.starting(&mut generation, startup_deadline).await {
                 Ok(true) => {
                     while let Some(client) = self.waiting.pop_front() {
                         generation.relay(client.stream, self.service.startup_timeout);
                     }
-                    if let Err(error) = self.running(&mut generation).await {
-                        eprintln!("{}: backend monitoring failed: {error}", self.service.name);
+                    let ready_at = Instant::now();
+                    let result = self.running(&mut generation).await;
+                    if ready_at.elapsed() >= self.service.failure_cooldown_reset {
+                        self.failure_delay = Duration::ZERO;
+                    }
+                    match result {
+                        Ok(RunEnd::Normal) => false,
+                        Ok(RunEnd::UnexpectedExit) => true,
+                        Err(error) => {
+                            eprintln!("{}: backend monitoring failed: {error}", self.service.name);
+                            true
+                        }
                     }
                 }
-                Ok(false) => {}
+                Ok(false) => false,
                 Err(error) => {
                     eprintln!(
                         "{}: generation {} startup failed: {error}",
                         self.service.name, generation.id
                     );
                     self.waiting.clear();
+                    true
                 }
-            }
+            };
 
-            if let Err(error) = self.stopping(generation).await {
+            let reject = failed && !self.service.failure_cooldown.is_zero();
+            if let Err(error) = self.stopping(generation, reject).await {
                 // FAILED. Keep the public listener to reject demand and do not
                 // start another generation with an unconfirmed cleanup.
                 eprintln!(
@@ -117,6 +145,44 @@ impl Supervisor {
                 self.waiting.clear();
                 self.reject_until_shutdown().await;
                 return Err(error);
+            }
+            if failed {
+                self.record_failure();
+            }
+        }
+    }
+
+    fn record_failure(&mut self) {
+        if self.service.failure_cooldown.is_zero() {
+            return;
+        }
+        self.failure_delay = if self.failure_delay.is_zero() {
+            self.service.failure_cooldown
+        } else {
+            self.failure_delay
+                .saturating_mul(2)
+                .min(self.service.failure_cooldown_max)
+        };
+        self.cooldown_until = Some(Instant::now() + self.failure_delay);
+        eprintln!(
+            "{}: startup cooldown for {}s",
+            self.service.name,
+            self.failure_delay.as_secs()
+        );
+    }
+
+    async fn reject_during_cooldown(&mut self, deadline: Instant) {
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.shutdown.changed() => {
+                    self.close_listener();
+                    return;
+                }
+                () = sleep_until(deadline) => return,
+                result = accept(&self.listener, self.accept_after) => {
+                    self.admit(result, self.service.max_connections);
+                }
             }
         }
     }
@@ -212,7 +278,7 @@ impl Supervisor {
         }
     }
 
-    async fn running(&mut self, generation: &mut Generation) -> io::Result<()> {
+    async fn running(&mut self, generation: &mut Generation) -> io::Result<RunEnd> {
         let mut idle = None;
         let service = &self.service;
         let port = generation.target.port();
@@ -226,14 +292,14 @@ impl Supervisor {
                 _ = self.shutdown.changed() => {
                     self.listener.take();
                     self.waiting.clear();
-                    return Ok(());
+                    return Ok(RunEnd::Normal);
                 }
                 result = wait_exit(&mut generation.group) => {
                     result?;
                     eprintln!("{}: generation {} exited while running", self.service.name, generation.id);
-                    return Ok(());
+                    return Ok(RunEnd::UnexpectedExit);
                 }
-                result = &mut health => return result,
+                result = &mut health => return result.map(|()| RunEnd::UnexpectedExit),
                 result = accept(&self.listener, self.accept_after) => {
                     if let Some(stream) = admit(result, generation.relays.len(), service, &mut self.accept_after) {
                         generation.relays.spawn(proxy::relay(stream, port, service.startup_timeout));
@@ -249,14 +315,14 @@ impl Supervisor {
                 }
                 () = at(idle) => {
                     if generation.relays.is_empty() && !generation.ipc.is_busy() {
-                        return Ok(());
+                        return Ok(RunEnd::Normal);
                     }
                 }
             }
         }
     }
 
-    async fn stopping(&mut self, mut generation: Generation) -> io::Result<()> {
+    async fn stopping(&mut self, mut generation: Generation, reject: bool) -> io::Result<()> {
         eprintln!(
             "{}: stopping generation {}",
             self.service.name, generation.id
@@ -289,7 +355,8 @@ impl Supervisor {
                         self.waiting.clear();
                     }
                     result = accept(&self.listener, self.accept_after) => {
-                        if let Some(stream) = admit(result, self.waiting.len(), service, &mut self.accept_after) {
+                        let used = if reject { service.max_connections } else { self.waiting.len() };
+                        if let Some(stream) = admit(result, used, service, &mut self.accept_after) {
                             self.waiting.push_back(Waiting {
                                 stream,
                                 deadline: Instant::now() + service.startup_timeout,
