@@ -12,6 +12,8 @@
 | [Health checks](health-checks.md) | Startup readiness, runtime monitoring and failure handling |
 | [IPC protocol](ipc.md) | BUSY/IDLE locks, wire format and backend integration |
 | [Operations](operations.md) | Running under a supervisor, logs, restarts and troubleshooting |
+| [systemd on Linux](systemd.md) | User and system services, boot startup, graceful shutdown and journal logs |
+| [launchd on macOS](launchd.md) | LaunchAgent and LaunchDaemon, login or boot startup, graceful shutdown and file logs |
 | [Architecture](architecture.md) | Runtime design, modules and resource ownership |
 | [Testing and CI](testing.md) | Verification commands, integration coverage and supported test environments |
 | [Benchmarks](benchmarks.md) | Reproducible performance measurement |

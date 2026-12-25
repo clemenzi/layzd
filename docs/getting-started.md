@@ -44,4 +44,4 @@ The first connection starts Python on a dynamically assigned private port. The d
 
 Press Ctrl-C to stop the daemon and its managed services. Changes to the TOML file require a daemon restart.
 
-See [service examples](examples.md) for other backend configurations and [operations](operations.md) for running the daemon continuously.
+See [service examples](examples.md) for other backend configurations and [operations](operations.md) for general troubleshooting. For automatic startup, follow the [systemd](systemd.md) or [launchd](launchd.md) guide.

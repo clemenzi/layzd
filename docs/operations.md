@@ -6,6 +6,11 @@ The daemon runs in the foreground and takes its configuration from the environme
 
 With launchd on macOS or systemd on Linux, configure the supervisor to execute the release binary directly in the foreground, with the intended user, working directory, environment and configuration path. Allow enough shutdown time for the configured stop timeout and additional cleanup operations.
 
+Follow the platform-specific installation and management guides:
+
+- [systemd on Linux](systemd.md)
+- [launchd on macOS](launchd.md)
+
 Public listeners bind during daemon startup. The readiness message reports how many listeners were opened. A remote host must remain awake and reachable to accept network requests.
 
 ## Restart and shutdown
