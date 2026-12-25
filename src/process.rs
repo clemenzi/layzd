@@ -1,4 +1,7 @@
-use crate::config::{LOOPBACK, Service};
+use crate::{
+    config::{LOOPBACK, Service},
+    runtime,
+};
 use nix::{
     errno::Errno,
     libc,
@@ -7,10 +10,10 @@ use nix::{
 };
 use socket2::{Domain, Socket, Type};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::{self, ErrorKind},
     net::SocketAddr,
-    path::Path,
+    path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     sync::{Arc, Mutex},
     time::Duration,
@@ -35,20 +38,31 @@ fn reserve(port: u16) -> io::Result<Socket> {
     Ok(socket)
 }
 
-pub type ReservedPorts = Arc<Mutex<HashSet<u16>>>;
+#[derive(Default)]
+pub struct PortReservations {
+    pub configured: HashSet<u16>,
+    pub active: HashMap<u16, String>,
+}
+
+pub type ReservedPorts = Arc<Mutex<PortReservations>>;
 
 pub struct Target {
     port: u16,
-    dynamic: Option<ReservedPorts>,
+    reservation: Option<ReservedPorts>,
 }
 
 impl Target {
-    pub fn select(explicit: Option<u16>, reserved: &ReservedPorts) -> io::Result<Self> {
-        if let Some(port) = explicit {
+    pub fn select(service: &Service, reserved: &ReservedPorts) -> io::Result<Self> {
+        let mut ports = reserved.lock().unwrap();
+        if let Some(port) = service.target {
+            if ports.active.contains_key(&port) {
+                return Err(io::Error::new(ErrorKind::AddrInUse, "target is reserved"));
+            }
             reserve(port)?.listen(1)?;
+            ports.active.insert(port, service.name.clone());
             return Ok(Self {
                 port,
-                dynamic: None,
+                reservation: Some(reserved.clone()),
             });
         }
 
@@ -56,16 +70,15 @@ impl Target {
         // The latter prevent two of our own starting generations sharing a
         // target after the socket has been released for the backend's bind.
         let mut skipped = Vec::new();
-        let mut ports = reserved.lock().unwrap();
         for _ in 0..32 {
             let socket = reserve(0)?;
             let port = socket.local_addr()?.as_socket_ipv4().unwrap().port();
-            if !ports.contains(&port) {
+            if !ports.configured.contains(&port) && !ports.active.contains_key(&port) {
                 socket.listen(1)?;
-                ports.insert(port);
+                ports.active.insert(port, service.name.clone());
                 return Ok(Self {
                     port,
-                    dynamic: Some(reserved.clone()),
+                    reservation: Some(reserved.clone()),
                 });
             }
             skipped.push(socket);
@@ -80,14 +93,14 @@ impl Target {
     }
 
     pub fn keep_reserved(&mut self) {
-        self.dynamic = None;
+        self.reservation = None;
     }
 }
 
 impl Drop for Target {
     fn drop(&mut self) {
-        if let Some(ports) = &self.dynamic {
-            ports.lock().unwrap().remove(&self.port);
+        if let Some(ports) = &self.reservation {
+            ports.lock().unwrap().active.remove(&self.port);
         }
     }
 }
@@ -96,10 +109,17 @@ pub struct Group {
     child: Child,
     sigchld: unix::Signal,
     kill_sent: bool,
+    record: PathBuf,
 }
 
 impl Group {
-    pub fn spawn(service: &Service, args: &[String], target: u16, ipc: &Path) -> io::Result<Self> {
+    pub fn spawn(
+        service: &Service,
+        args: &[String],
+        target: u16,
+        ipc: &Path,
+        record: &Path,
+    ) -> io::Result<Self> {
         let sigchld = unix::signal(SignalKind::child())?;
         let mut command = Command::new(&args[0]);
         command
@@ -115,11 +135,30 @@ impl Group {
         if let Some(cwd) = &service.cwd {
             command.current_dir(cwd);
         }
+        runtime::prepare_group(record)?;
+        let child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                std::fs::remove_file(record)?;
+                return Err(error);
+            }
+        };
+        if let Err(error) = runtime::record_group(record, child.id().unwrap()) {
+            eprintln!(
+                "{}: could not record process identity: {error}",
+                service.name
+            );
+        }
         Ok(Self {
-            child: command.spawn()?,
+            child,
             sigchld,
             kill_sent: false,
+            record: record.to_owned(),
         })
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.child.id()
     }
 
     fn leader(&self) -> io::Result<Pid> {
@@ -164,7 +203,9 @@ impl Group {
 
     pub async fn reap_launcher(&mut self) -> io::Result<ExitStatus> {
         self.wait_exit().await?;
-        self.child.wait().await
+        let status = self.child.wait().await?;
+        std::fs::remove_file(&self.record)?;
+        Ok(status)
     }
 
     fn signal(&self, signal: Signal) -> io::Result<()> {
@@ -189,7 +230,9 @@ impl Group {
         self.kill_sent = signalled.is_ok();
         let status = timeout_at(deadline, self.child.wait()).await;
         signalled?;
-        status?
+        let status = status??;
+        std::fs::remove_file(&self.record)?;
+        Ok(status)
     }
 }
 
@@ -247,8 +290,9 @@ pub async fn execute(
     target: u16,
     ipc: &Path,
     deadline: Instant,
+    record: &Path,
 ) -> io::Result<()> {
-    *helper = Some(Group::spawn(service, args, target, ipc)?);
+    *helper = Some(Group::spawn(service, args, target, ipc, record)?);
     let group = helper.as_mut().unwrap();
     let exited = timeout_at(deadline, group.wait_exit()).await;
     let status = group.kill_and_reap(Instant::now() + CLEANUP_TIMEOUT).await;
@@ -278,6 +322,7 @@ pub async fn stop(
     service: &Service,
     target: u16,
     ipc: &Path,
+    record: &Path,
 ) -> io::Result<()> {
     // A detached launcher may still be running after interrupted startup.
     // Cancel it before invoking stop, so it cannot start the backend later.
@@ -297,7 +342,7 @@ pub async fn stop(
     };
     let deadline = Instant::now() + service.stop_timeout;
     let orderly = if let Some(args) = &service.stop {
-        custom_stop(args, group.as_mut(), service, target, ipc, deadline).await
+        custom_stop(args, group.as_mut(), service, target, ipc, deadline, record).await
     } else {
         let group = group.as_mut().unwrap();
         match group.signal(Signal::SIGTERM) {
@@ -316,6 +361,10 @@ pub async fn stop(
     launcher?;
     orderly?;
     reaped?;
+    confirm_stopped(target).await
+}
+
+pub async fn confirm_stopped(target: u16) -> io::Result<()> {
     let cleanup = Instant::now() + CLEANUP_TIMEOUT;
     loop {
         // TIME_WAIT can prevent binding after a clean stop. Check for an
@@ -344,9 +393,10 @@ async fn custom_stop(
     target: u16,
     ipc: &Path,
     deadline: Instant,
+    record: &Path,
 ) -> io::Result<()> {
     let mut helper = None;
-    let result = execute(&mut helper, service, args, target, ipc, deadline).await;
+    let result = execute(&mut helper, service, args, target, ipc, deadline, record).await;
     let cleanup = cancel(&mut helper).await;
     result
         .and(cleanup)

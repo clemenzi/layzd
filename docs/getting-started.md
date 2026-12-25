@@ -42,6 +42,6 @@ curl -v http://127.0.0.1:8080/
 
 The first connection starts Python on a dynamically assigned private port. The daemon relays the request and subsequent connections to that backend. After 30 seconds with no active clients or IPC locks, the backend stops. Access the public port again to start another generation.
 
-Press Ctrl-C to stop the daemon and its managed services. Changes to the TOML file require a daemon restart.
+Press Ctrl-C to stop the daemon and its managed services. Send `SIGHUP` to the daemon process to apply TOML changes while it is running.
 
 See [service examples](examples.md) for other backend configurations and [operations](operations.md) for general troubleshooting. For automatic startup, follow the [systemd](systemd.md) or [launchd](launchd.md) guide.

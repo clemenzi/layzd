@@ -1,3 +1,7 @@
+use crate::{
+    config::Service,
+    runtime::{GenerationRecord, Runtime},
+};
 use std::{
     collections::HashSet,
     fs, io,
@@ -65,7 +69,11 @@ struct Request {
 }
 
 impl Ipc {
-    pub fn new() -> io::Result<Self> {
+    pub fn new(
+        service: &Service,
+        target: u16,
+        runtime: &Runtime,
+    ) -> io::Result<(Self, GenerationRecord)> {
         // A short trusted parent keeps the name below macOS's sun_path limit.
         let dir = tempfile::Builder::new()
             .prefix("lzd-")
@@ -77,24 +85,44 @@ impl Ipc {
             dir,
             bound: false,
         };
-        let listener = UnixListener::bind(&socket.path)?;
-        socket.bound = true;
-        fs::set_permissions(&socket.path, fs::Permissions::from_mode(0o600))?;
+        let record = runtime.begin(service, target, &socket.path)?;
+        let listener = (|| {
+            let listener = UnixListener::bind(&socket.path)?;
+            socket.bound = true;
+            fs::set_permissions(&socket.path, fs::Permissions::from_mode(0o600))?;
+            Ok::<_, io::Error>(listener)
+        })();
+        let listener = match listener {
+            Ok(listener) => listener,
+            Err(error) => {
+                if socket.cleanup().is_ok() {
+                    let _ = record.remove();
+                }
+                return Err(error);
+            }
+        };
         let (tx, rx) = mpsc::channel(MAX_PEERS);
-        Ok(Self {
-            listener,
-            peers: JoinSet::new(),
-            busy: HashSet::new(),
-            tx,
-            rx,
-            request: None,
-            retry_accept: tokio::time::Instant::now(),
-            socket,
-        })
+        Ok((
+            Self {
+                listener,
+                peers: JoinSet::new(),
+                busy: HashSet::new(),
+                tx,
+                rx,
+                request: None,
+                retry_accept: tokio::time::Instant::now(),
+                socket,
+            },
+            record,
+        ))
     }
 
     pub fn path(&self) -> &Path {
         &self.socket.path
+    }
+
+    pub fn busy_count(&self) -> usize {
+        self.busy.len()
     }
 
     pub fn is_busy(&self) -> bool {
@@ -143,6 +171,10 @@ impl Ipc {
 
     pub async fn close(mut self) -> io::Result<()> {
         self.peers.shutdown().await;
+        self.discard()
+    }
+
+    pub fn discard(mut self) -> io::Result<()> {
         drop(self.listener);
         self.socket.cleanup()
     }

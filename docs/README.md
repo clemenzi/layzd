@@ -11,6 +11,7 @@
 | [TCP relay](networking.md) | Listening addresses, port allocation, connection limits and forwarding |
 | [Health checks](health-checks.md) | Startup readiness, runtime monitoring and failure handling |
 | [IPC protocol](ipc.md) | BUSY/IDLE locks, wire format and backend integration |
+| [Status socket](status.md) | Optional read-only daemon-wide service snapshots |
 | [Operations](operations.md) | Running under a supervisor, logs, restarts and troubleshooting |
 | [systemd on Linux](systemd.md) | User and system services, boot startup, graceful shutdown and journal logs |
 | [launchd on macOS](launchd.md) | LaunchAgent and LaunchDaemon, login or boot startup, graceful shutdown and file logs |

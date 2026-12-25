@@ -97,7 +97,7 @@ The job will also load on subsequent graphical logins while its plist is install
 | `launchctl bootout "gui/$(id -u)/local.lazyd"` | Stop and unload |
 | `launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/local.lazyd.plist"` | Load and start again |
 
-To restart after editing the TOML or plist, use `bootout`, validate the plist with `plutil -lint`, and then `bootstrap` again. The stop phase gives lazyd the opportunity to clean up its active backend generations.
+For TOML-only changes, send `SIGHUP` to the daemon PID shown by `launchctl print` and check stderr. To restart after editing the plist, use `bootout`, validate the plist with `plutil -lint`, and then `bootstrap` again. The stop phase gives lazyd the opportunity to clean up its active backend generations.
 
 To stop automatic startup on later logins while keeping the plist, unload and disable the job:
 
@@ -192,7 +192,7 @@ Use sudo to manage the system job:
 | `tail -f /Users/alice/Library/Logs/lazyd/stderr.log` | Follow daemon and backend stderr |
 | `tail -f /Users/alice/Library/Logs/lazyd/stdout.log` | Follow backend stdout |
 
-After changing the TOML or plist, unload, validate the plist and bootstrap again. To stop automatic startup at boot, unload the job and run `sudo launchctl disable system/local.lazyd`. Enable it again before the next bootstrap.
+For TOML-only changes, send `SIGHUP` to the daemon PID shown by `sudo launchctl print` and check stderr. After changing the plist, unload, validate the plist and bootstrap again. To stop automatic startup at boot, unload the job and run `sudo launchctl disable system/local.lazyd`. Enable it again before the next bootstrap.
 
 ## Shutdown and recovery
 

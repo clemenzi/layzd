@@ -1,3 +1,12 @@
+# Send SIGHUP to lazyd after saving changes. Active generations retain their
+# settings until the next start. See docs/operations.md for reload behavior.
+
+# Runtime recovery records are stored automatically in the runtime/ directory
+# beside services.toml. See docs/operations.md for crash recovery.
+
+# Optional daemon-wide, read-only status socket. Use a private directory.
+# status_socket = "/tmp/lazyd-1000/status.sock"
+
 [defaults]
 bind = "127.0.0.1"
 idle = 300
@@ -8,12 +17,18 @@ foreground = true
 healthcheck_interval = 10
 healthcheck_timeout = 2
 healthcheck_retries = 3
+# Set to a positive number of seconds to enable exponential failure cooldown.
+failure_cooldown = 0
+failure_cooldown_max = 60
+failure_cooldown_reset = 30
 
 # Uses HOST and PORT. Set cwd to the real project directory.
 [services.cinema]
 port = 8080
 command = ["node", "server.js"]
 cwd = "/Users/vcz/Projects/cinema"
+# Wait for the postgres service below to be ready and hold it while cinema runs.
+depends_on = ["postgres"]
 
 # The legacy server must listen on 127.0.0.1:3001.
 [services.transcription]
@@ -26,6 +41,7 @@ startup_timeout = 120
 env = { MODEL = "local" }
 
 # Pre-create the container with a 127.0.0.1:15432 -> 5432 mapping.
+# A daemon crash may require manual verification and cleanup of the container.
 [services.postgres]
 port = 5432
 target = 15432

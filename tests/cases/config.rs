@@ -38,6 +38,18 @@ fn rejects_missing_and_invalid_configuration() {
             "stop_timeout must",
         ),
         (
+            "[services.bad]\nport = 80\ncommand = [\"echo\"]\nfailure_cooldown = 61",
+            "failure_cooldown must not exceed",
+        ),
+        (
+            "[services.bad]\nport = 80\ncommand = [\"echo\"]\nfailure_cooldown_max = 0",
+            "failure_cooldown_max must",
+        ),
+        (
+            "[services.bad]\nport = 80\ncommand = [\"echo\"]\nfailure_cooldown_reset = 0",
+            "failure_cooldown_reset must",
+        ),
+        (
             "[services.bad]\nport = 80\ncommand = [\"echo\"]\nmax_connections = 0",
             "max_connections",
         ),

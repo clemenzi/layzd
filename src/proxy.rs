@@ -26,6 +26,7 @@ async fn probe(
     ipc: &Path,
     helper: &mut Option<Group>,
     deadline: Instant,
+    record: &Path,
 ) -> io::Result<()> {
     let now = Instant::now();
     if now >= deadline {
@@ -36,7 +37,7 @@ async fn probe(
     }
     let deadline = deadline.min(now + service.healthcheck_timeout);
     if let Some(args) = &service.healthcheck {
-        process::execute(helper, service, args, port, ipc, deadline).await
+        process::execute(helper, service, args, port, ipc, deadline, record).await
     } else {
         timeout_at(deadline, TcpStream::connect(backend(port))).await??;
         Ok(())
@@ -49,13 +50,14 @@ pub async fn ready(
     ipc: &Path,
     helper: &mut Option<Group>,
     deadline: Instant,
+    record: &Path,
 ) -> io::Result<()> {
     loop {
         wait_ready(port).await;
         if service.healthcheck.is_none() {
             return Ok(());
         }
-        let result = probe(service, port, ipc, helper, deadline).await;
+        let result = probe(service, port, ipc, helper, deadline, record).await;
         if result.is_ok() || helper.is_some() {
             return result;
         }
@@ -68,12 +70,13 @@ pub async fn monitor(
     port: u16,
     ipc: &Path,
     helper: &mut Option<Group>,
+    record: &Path,
 ) -> io::Result<()> {
     let mut failures = 0;
     loop {
         sleep(service.healthcheck_interval).await;
         let deadline = Instant::now() + service.healthcheck_timeout;
-        match probe(service, port, ipc, helper, deadline).await {
+        match probe(service, port, ipc, helper, deadline, record).await {
             Ok(()) => failures = 0,
             Err(error) => {
                 failures += 1;
