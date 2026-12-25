@@ -2,6 +2,7 @@ mod config;
 mod ipc;
 mod process;
 mod proxy;
+mod runtime;
 mod service;
 
 use service::Supervisor;
@@ -28,21 +29,24 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> io::Result<()> {
-    let services = config::load()?;
-    let reserved = Arc::new(Mutex::new(
-        services
-            .iter()
-            .flat_map(|service| {
-                service
-                    .target
-                    .into_iter()
-                    .chain(config::loopback_listener_port(service.listen))
-            })
-            .collect::<HashSet<_>>(),
-    ));
+    let path = config::path()?;
+    let services = config::load(&path)?;
+    let runtime = Arc::new(runtime::Runtime::open(
+        path.parent().unwrap().join("runtime"),
+    )?);
+    let mut reserved = services
+        .iter()
+        .flat_map(|service| {
+            service
+                .target
+                .into_iter()
+                .chain(config::loopback_listener_port(service.listen))
+        })
+        .collect::<HashSet<_>>();
 
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
+    let mut blocked = runtime.recover(&services, &mut reserved).await?;
     let mut listeners = Vec::new();
     for service in services {
         let listener = TcpListener::bind(service.listen).await.map_err(|error| {
@@ -54,10 +58,22 @@ async fn run() -> io::Result<()> {
         listeners.push((service, listener));
     }
 
+    let reserved = Arc::new(Mutex::new(reserved));
     let (shutdown, receiver) = watch::channel(());
     let mut tasks = JoinSet::new();
     for (service, listener) in listeners {
-        tasks.spawn(Supervisor::new(service, listener, receiver.clone(), reserved.clone()).run());
+        let error = blocked.remove(&service.name);
+        tasks.spawn(
+            Supervisor::new(
+                service,
+                listener,
+                receiver.clone(),
+                reserved.clone(),
+                runtime.clone(),
+                error,
+            )
+            .run(),
+        );
     }
     eprintln!("lazyd: ready ({} TCP listeners)", tasks.len());
     let mut result = Ok(());

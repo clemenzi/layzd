@@ -32,6 +32,7 @@ The daemon writes status messages and errors to stderr. Backend and helper stdou
 | `stopping generation` | Cleanup is underway |
 | `stopped generation` | Cleanup completed successfully |
 | `cleanup failed, restart after checking the service` | The supervisor cannot safely launch another generation |
+| `recovery blocked` | A stale generation cannot be verified or cleaned up safely |
 | `shutting down` | Daemon-wide shutdown has started |
 
 ## Troubleshooting
@@ -48,6 +49,18 @@ The daemon writes status messages and errors to stderr. Backend and helper stdou
 | Repeated health failures | Run the equivalent probe against the private listener using the service's environment |
 | Cleanup failed | Inspect the stop command, live backend processes and whether the private listener disappeared before restarting |
 
-After SIGKILL or a daemon crash, some backend processes or IPC sockets may survive. The next daemon instance does not adopt external listeners. It reports an occupied fixed backend port when requested, or selects another available dynamic port. Inspect and clean up any surviving processes and stale sockets belonging to the old generation before restarting services.
+## Crash recovery
+
+The daemon creates a private `runtime/` directory beside `services.toml`, using mode 0700 and mode 0600 for its records. The configuration directory must be owned by the daemon user and writable only by that user. An exclusive file lock prevents concurrent daemons from using the same runtime directory.
+
+Each active generation records its service name, management mode, private port, IPC directory identity and process group identities. Records contain no environment values or command arguments. The daemon writes process records before spawning commands and removes them after cleanup. Stopped services have no generation records.
+
+On restart, the daemon inspects stale records before accepting demand. It can stop a foreground backend and its verified process group members using SIGTERM and a bounded SIGKILL fallback. Linux uses boot and process start identity with pidfds (Linux 5.3 or later). macOS uses process start identity and kernel-checked audit tokens. Both inspect group membership during recovery. The daemon also checks that the backend port is no longer listening and that the recorded IPC socket is owned and inactive before removing it.
+
+If a record is incomplete, a process identity changed, or cleanup cannot be confirmed, the affected service rejects demand until the operator resolves the stale generation. Unrelated services remain available. Detached services and foreground services with custom stop commands may manage resources outside the recorded process group. For those configurations, the daemon cannot establish that a previous external service still belongs to the old generation or that the current stop command is safe. It preserves their records and requires operator verification after an interrupted generation. Occupied ports alone never establish ownership.
+
+When the log contains `recovery blocked`, stop the daemon and inspect the indicated private runtime record. Identify the old generation's resources and use the service's own management mechanism to clean them up if their ownership is confirmed. Verify that the recorded backend is stopped and the recorded IPC directory is inactive. Remove only the resolved generation's stale IPC artifacts and its record directory, then restart the daemon. If ownership remains uncertain, leave the record in place.
+
+An idle daemon keeps only the runtime directory lock open. It does not poll process identities or write generation records for stopped services.
 
 See [service lifecycle](lifecycle.md) and [networking](networking.md) for failure semantics.

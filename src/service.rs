@@ -3,8 +3,9 @@ use crate::{
     ipc::Ipc,
     process::{self, Group, ReservedPorts, Target},
     proxy,
+    runtime::{GenerationRecord, Runtime},
 };
-use std::{collections::VecDeque, future::pending, io, time::Duration};
+use std::{collections::VecDeque, future::pending, io, sync::Arc, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::watch,
@@ -24,6 +25,7 @@ struct Generation {
     helper: Option<Group>,
     ipc: Ipc,
     relays: JoinSet<()>,
+    record: GenerationRecord,
 }
 
 impl Generation {
@@ -41,6 +43,8 @@ pub struct Supervisor {
     waiting: VecDeque<Waiting>,
     generation: u64,
     accept_after: Instant,
+    runtime: Arc<Runtime>,
+    blocked: Option<io::Error>,
 }
 
 impl Supervisor {
@@ -49,6 +53,8 @@ impl Supervisor {
         listener: TcpListener,
         shutdown: watch::Receiver<()>,
         reserved: ReservedPorts,
+        runtime: Arc<Runtime>,
+        blocked: Option<io::Error>,
     ) -> Self {
         Self {
             service,
@@ -58,10 +64,16 @@ impl Supervisor {
             waiting: VecDeque::new(),
             generation: 0,
             accept_after: Instant::now(),
+            runtime,
+            blocked,
         }
     }
 
     pub async fn run(mut self) -> io::Result<()> {
+        if let Some(error) = self.blocked.take() {
+            self.reject_until_shutdown().await;
+            return Err(error);
+        }
         loop {
             expire_waiting(&mut self.waiting);
             if self.listener.is_none() || self.shutdown.has_changed().unwrap_or(true) {
@@ -124,13 +136,22 @@ impl Supervisor {
     fn spawn(&mut self) -> io::Result<Generation> {
         let target = Target::select(self.service.target, &self.reserved)
             .map_err(|error| io::Error::other(format!("backend port unavailable: {error}")))?;
-        let ipc = Ipc::new()?;
+        let (ipc, record) = Ipc::new(&self.service, target.port(), &self.runtime)?;
         let group = Group::spawn(
             &self.service,
             &self.service.command,
             target.port(),
             ipc.path(),
-        )?;
+            &record.backend(),
+        );
+        let group = match group {
+            Ok(group) => group,
+            Err(error) => {
+                ipc.discard()?;
+                record.remove()?;
+                return Err(error);
+            }
+        };
         self.generation += 1;
         eprintln!(
             "{}: started generation {} on 127.0.0.1:{}",
@@ -145,6 +166,7 @@ impl Supervisor {
             helper: None,
             ipc,
             relays: JoinSet::new(),
+            record,
         })
     }
 
@@ -155,12 +177,14 @@ impl Supervisor {
     ) -> io::Result<bool> {
         let service = &self.service;
         let path = generation.ipc.path().to_path_buf();
+        let record = generation.record.helper();
         let readiness = proxy::ready(
             service,
             generation.target.port(),
             &path,
             &mut generation.helper,
             deadline,
+            &record,
         );
         let timeout = sleep_until(deadline);
         tokio::pin!(readiness, timeout);
@@ -217,7 +241,8 @@ impl Supervisor {
         let service = &self.service;
         let port = generation.target.port();
         let path = generation.ipc.path().to_path_buf();
-        let health = proxy::monitor(service, port, &path, &mut generation.helper);
+        let record = generation.record.helper();
+        let health = proxy::monitor(service, port, &path, &mut generation.helper, &record);
         tokio::pin!(health);
         loop {
             let quiescent = generation.relays.is_empty() && !generation.ipc.is_busy();
@@ -266,6 +291,7 @@ impl Supervisor {
         let path = generation.ipc.path().to_path_buf();
         let result = {
             let service = &self.service;
+            let record = generation.record.stop_helper();
             let stop = async {
                 let health_cleanup = process::cancel(&mut generation.helper).await;
                 process::stop(
@@ -273,6 +299,7 @@ impl Supervisor {
                     service,
                     generation.target.port(),
                     &path,
+                    &record,
                 )
                 .await?;
                 health_cleanup
@@ -305,12 +332,14 @@ impl Supervisor {
                 }
             }
         };
+        let result = result.and_then(|_| generation.record.mark_clean());
         let ipc = generation.ipc.close().await;
         if result.is_err() || ipc.is_err() {
             generation.target.keep_reserved();
         }
         result?;
         ipc?;
+        generation.record.remove()?;
         eprintln!(
             "{}: stopped generation {}",
             self.service.name, generation.id

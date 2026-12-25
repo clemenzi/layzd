@@ -1,3 +1,5 @@
+# Runtime recovery records are stored automatically in the runtime/ directory
+# beside services.toml. See docs/operations.md for crash recovery.
 [defaults]
 bind = "127.0.0.1"
 idle = 300
@@ -26,6 +28,7 @@ startup_timeout = 120
 env = { MODEL = "local" }
 
 # Pre-create the container with a 127.0.0.1:15432 -> 5432 mapping.
+# A daemon crash may require manual verification and cleanup of the container.
 [services.postgres]
 port = 5432
 target = 15432

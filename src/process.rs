@@ -1,4 +1,7 @@
-use crate::config::{LOOPBACK, Service};
+use crate::{
+    config::{LOOPBACK, Service},
+    runtime,
+};
 use nix::{
     errno::Errno,
     libc,
@@ -10,7 +13,7 @@ use std::{
     collections::HashSet,
     io::{self, ErrorKind},
     net::SocketAddr,
-    path::Path,
+    path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     sync::{Arc, Mutex},
     time::Duration,
@@ -96,10 +99,17 @@ pub struct Group {
     child: Child,
     sigchld: unix::Signal,
     kill_sent: bool,
+    record: PathBuf,
 }
 
 impl Group {
-    pub fn spawn(service: &Service, args: &[String], target: u16, ipc: &Path) -> io::Result<Self> {
+    pub fn spawn(
+        service: &Service,
+        args: &[String],
+        target: u16,
+        ipc: &Path,
+        record: &Path,
+    ) -> io::Result<Self> {
         let sigchld = unix::signal(SignalKind::child())?;
         let mut command = Command::new(&args[0]);
         command
@@ -115,10 +125,25 @@ impl Group {
         if let Some(cwd) = &service.cwd {
             command.current_dir(cwd);
         }
+        runtime::prepare_group(record)?;
+        let child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                std::fs::remove_file(record)?;
+                return Err(error);
+            }
+        };
+        if let Err(error) = runtime::record_group(record, child.id().unwrap()) {
+            eprintln!(
+                "{}: could not record process identity: {error}",
+                service.name
+            );
+        }
         Ok(Self {
-            child: command.spawn()?,
+            child,
             sigchld,
             kill_sent: false,
+            record: record.to_owned(),
         })
     }
 
@@ -164,7 +189,9 @@ impl Group {
 
     pub async fn reap_launcher(&mut self) -> io::Result<ExitStatus> {
         self.wait_exit().await?;
-        self.child.wait().await
+        let status = self.child.wait().await?;
+        std::fs::remove_file(&self.record)?;
+        Ok(status)
     }
 
     fn signal(&self, signal: Signal) -> io::Result<()> {
@@ -189,7 +216,9 @@ impl Group {
         self.kill_sent = signalled.is_ok();
         let status = timeout_at(deadline, self.child.wait()).await;
         signalled?;
-        status?
+        let status = status??;
+        std::fs::remove_file(&self.record)?;
+        Ok(status)
     }
 }
 
@@ -247,8 +276,9 @@ pub async fn execute(
     target: u16,
     ipc: &Path,
     deadline: Instant,
+    record: &Path,
 ) -> io::Result<()> {
-    *helper = Some(Group::spawn(service, args, target, ipc)?);
+    *helper = Some(Group::spawn(service, args, target, ipc, record)?);
     let group = helper.as_mut().unwrap();
     let exited = timeout_at(deadline, group.wait_exit()).await;
     let status = group.kill_and_reap(Instant::now() + CLEANUP_TIMEOUT).await;
@@ -278,6 +308,7 @@ pub async fn stop(
     service: &Service,
     target: u16,
     ipc: &Path,
+    record: &Path,
 ) -> io::Result<()> {
     // A detached launcher may still be running after interrupted startup.
     // Cancel it before invoking stop, so it cannot start the backend later.
@@ -297,7 +328,7 @@ pub async fn stop(
     };
     let deadline = Instant::now() + service.stop_timeout;
     let orderly = if let Some(args) = &service.stop {
-        custom_stop(args, group.as_mut(), service, target, ipc, deadline).await
+        custom_stop(args, group.as_mut(), service, target, ipc, deadline, record).await
     } else {
         let group = group.as_mut().unwrap();
         match group.signal(Signal::SIGTERM) {
@@ -316,6 +347,10 @@ pub async fn stop(
     launcher?;
     orderly?;
     reaped?;
+    confirm_stopped(target).await
+}
+
+pub async fn confirm_stopped(target: u16) -> io::Result<()> {
     let cleanup = Instant::now() + CLEANUP_TIMEOUT;
     loop {
         // TIME_WAIT can prevent binding after a clean stop. Check for an
@@ -344,9 +379,10 @@ async fn custom_stop(
     target: u16,
     ipc: &Path,
     deadline: Instant,
+    record: &Path,
 ) -> io::Result<()> {
     let mut helper = None;
-    let result = execute(&mut helper, service, args, target, ipc, deadline).await;
+    let result = execute(&mut helper, service, args, target, ipc, deadline, record).await;
     let cleanup = cancel(&mut helper).await;
     result
         .and(cleanup)

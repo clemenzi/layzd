@@ -109,6 +109,10 @@ impl TestDir {
         )
     }
 
+    pub fn runtime(&self) -> PathBuf {
+        self.config.parent().unwrap().join("runtime")
+    }
+
     pub fn service_dir(&self, name: &str) -> PathBuf {
         self.root.path().join(name)
     }
