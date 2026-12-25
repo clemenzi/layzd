@@ -4,7 +4,7 @@ use crate::{
     process::{self, Group, ReservedPorts, Target},
     proxy,
 };
-use std::{collections::VecDeque, future::pending, io, time::Duration};
+use std::{collections::VecDeque, future::pending, io, sync::Arc, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::watch,
@@ -33,10 +33,16 @@ impl Generation {
     }
 }
 
+#[derive(Clone)]
+pub struct Configuration {
+    pub service: Arc<Service>,
+    pub listener: Arc<TcpListener>,
+}
+
 pub struct Supervisor {
-    service: Service,
-    listener: Option<TcpListener>,
-    shutdown: watch::Receiver<()>,
+    service: Arc<Service>,
+    listener: Option<Arc<TcpListener>>,
+    updates: watch::Receiver<Option<Configuration>>,
     reserved: ReservedPorts,
     waiting: VecDeque<Waiting>,
     generation: u64,
@@ -45,15 +51,14 @@ pub struct Supervisor {
 
 impl Supervisor {
     pub fn new(
-        service: Service,
-        listener: TcpListener,
-        shutdown: watch::Receiver<()>,
+        configuration: Configuration,
+        updates: watch::Receiver<Option<Configuration>>,
         reserved: ReservedPorts,
     ) -> Self {
         Self {
-            service,
-            listener: Some(listener),
-            shutdown,
+            service: configuration.service,
+            listener: Some(configuration.listener),
+            updates,
             reserved,
             waiting: VecDeque::new(),
             generation: 0,
@@ -64,13 +69,18 @@ impl Supervisor {
     pub async fn run(mut self) -> io::Result<()> {
         loop {
             expire_waiting(&mut self.waiting);
-            if self.listener.is_none() || self.shutdown.has_changed().unwrap_or(true) {
+            let Some(configuration) = self.updates.borrow_and_update().clone() else {
                 return Ok(());
-            }
+            };
+            // A generation uses one immutable configuration through cleanup.
+            self.service = configuration.service;
+            self.listener = Some(configuration.listener);
+            self.waiting.truncate(self.service.max_connections);
             // STOPPED. No deadline or background task until demand arrives.
             if self.waiting.is_empty() {
                 tokio::select! {
-                    _ = self.shutdown.changed() => return Ok(()),
+                    biased;
+                    _ = self.updates.changed() => {},
                     result = accept(&self.listener, self.accept_after) => self.enqueue(result),
                 }
                 continue;
@@ -122,7 +132,7 @@ impl Supervisor {
     }
 
     fn spawn(&mut self) -> io::Result<Generation> {
-        let target = Target::select(self.service.target, &self.reserved)
+        let target = Target::select(&self.service, &self.reserved)
             .map_err(|error| io::Error::other(format!("backend port unavailable: {error}")))?;
         let ipc = Ipc::new()?;
         let group = Group::spawn(
@@ -166,10 +176,11 @@ impl Supervisor {
         tokio::pin!(readiness, timeout);
         loop {
             tokio::select! {
-                _ = self.shutdown.changed() => {
-                    self.listener.take();
-                    self.waiting.clear();
-                    return Ok(false);
+                _ = self.updates.changed() => {
+                    if !update_listener(&mut self.listener, &mut self.updates) {
+                        self.waiting.clear();
+                        return Ok(false);
+                    }
                 }
                 result = wait_exit(&mut generation.group) => {
                     result?;
@@ -223,10 +234,11 @@ impl Supervisor {
             let quiescent = generation.relays.is_empty() && !generation.ipc.is_busy();
             update_idle(&mut idle, quiescent, self.service.idle);
             tokio::select! {
-                _ = self.shutdown.changed() => {
-                    self.listener.take();
-                    self.waiting.clear();
-                    return Ok(());
+                _ = self.updates.changed() => {
+                    if !update_listener(&mut self.listener, &mut self.updates) {
+                        self.waiting.clear();
+                        return Ok(());
+                    }
                 }
                 result = wait_exit(&mut generation.group) => {
                     result?;
@@ -284,9 +296,10 @@ impl Supervisor {
                 expire_waiting(&mut self.waiting);
                 tokio::select! {
                     result = &mut stop => break result,
-                    _ = self.shutdown.changed(), if self.listener.is_some() => {
-                        self.listener.take();
-                        self.waiting.clear();
+                    _ = self.updates.changed(), if self.listener.is_some() => {
+                        if !update_listener(&mut self.listener, &mut self.updates) {
+                            self.waiting.clear();
+                        }
                     }
                     result = accept(&self.listener, self.accept_after) => {
                         if let Some(stream) = admit(result, self.waiting.len(), service, &mut self.accept_after) {
@@ -319,9 +332,9 @@ impl Supervisor {
     }
 
     async fn reject_until_shutdown(&mut self) {
-        while self.listener.is_some() && self.shutdown.has_changed().is_ok_and(|changed| !changed) {
+        while self.listener.is_some() {
             tokio::select! {
-                _ = self.shutdown.changed() => self.close_listener(),
+                _ = self.updates.changed() => { update_listener(&mut self.listener, &mut self.updates); },
                 result = accept(&self.listener, self.accept_after) => { self.admit(result, self.service.max_connections); }
             }
         }
@@ -339,11 +352,17 @@ impl Supervisor {
             });
         }
     }
+}
 
-    fn close_listener(&mut self) {
-        self.listener.take();
-        self.waiting.clear();
-    }
+fn update_listener(
+    listener: &mut Option<Arc<TcpListener>>,
+    updates: &mut watch::Receiver<Option<Configuration>>,
+) -> bool {
+    *listener = updates
+        .borrow_and_update()
+        .as_ref()
+        .map(|config| config.listener.clone());
+    listener.is_some()
 }
 
 fn admit(
@@ -362,7 +381,7 @@ fn admit(
     }
 }
 
-async fn accept(listener: &Option<TcpListener>, after: Instant) -> io::Result<TcpStream> {
+async fn accept(listener: &Option<Arc<TcpListener>>, after: Instant) -> io::Result<TcpStream> {
     match listener {
         Some(listener) => {
             if Instant::now() < after {

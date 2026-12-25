@@ -19,6 +19,7 @@ The tests require TCP loopback, Unix sockets and the ability to launch local pro
 | [Lifecycle](../tests/cases/lifecycle.rs) | Cold and warm relay, binary data, half-close, backpressure, resets, IPC locks, idle, dynamic/fixed targets, occupied ports and early exits |
 | [Concurrency](../tests/cases/concurrency.rs) | Shared cold start, admission limits, readiness timeout, queued demand during stop, expiration and startup IPC |
 | [Health](../tests/cases/health.rs) | Detached launchers, custom readiness, runtime health failure, cancellation, timeout cleanup, partial launch and detached stop confirmation |
+| [Reload](../tests/cases/reload.rs) | Added, removed and updated services, preserved relays and IPC locks, invalid reload rollback, active target reservations |
 | [Shutdown](../tests/cases/shutdown.rs) | Signal-driven shutdown, pending streams, busy IPC, SIGKILL fallback, process-group cleanup and failed stop |
 | [Config unit tests](../src/config.rs) | Health and detached settings validation and inheritance |
 

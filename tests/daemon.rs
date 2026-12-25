@@ -7,6 +7,8 @@ mod config;
 mod health;
 #[path = "cases/lifecycle.rs"]
 mod lifecycle;
+#[path = "cases/reload.rs"]
+mod reload;
 #[path = "cases/shutdown.rs"]
 mod shutdown;
 

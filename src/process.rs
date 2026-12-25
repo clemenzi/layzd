@@ -7,7 +7,7 @@ use nix::{
 };
 use socket2::{Domain, Socket, Type};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::{self, ErrorKind},
     net::SocketAddr,
     path::Path,
@@ -35,20 +35,31 @@ fn reserve(port: u16) -> io::Result<Socket> {
     Ok(socket)
 }
 
-pub type ReservedPorts = Arc<Mutex<HashSet<u16>>>;
+#[derive(Default)]
+pub struct PortReservations {
+    pub configured: HashSet<u16>,
+    pub active: HashMap<u16, String>,
+}
+
+pub type ReservedPorts = Arc<Mutex<PortReservations>>;
 
 pub struct Target {
     port: u16,
-    dynamic: Option<ReservedPorts>,
+    reservation: Option<ReservedPorts>,
 }
 
 impl Target {
-    pub fn select(explicit: Option<u16>, reserved: &ReservedPorts) -> io::Result<Self> {
-        if let Some(port) = explicit {
+    pub fn select(service: &Service, reserved: &ReservedPorts) -> io::Result<Self> {
+        let mut ports = reserved.lock().unwrap();
+        if let Some(port) = service.target {
+            if ports.active.contains_key(&port) {
+                return Err(io::Error::new(ErrorKind::AddrInUse, "target is reserved"));
+            }
             reserve(port)?.listen(1)?;
+            ports.active.insert(port, service.name.clone());
             return Ok(Self {
                 port,
-                dynamic: None,
+                reservation: Some(reserved.clone()),
             });
         }
 
@@ -56,16 +67,15 @@ impl Target {
         // The latter prevent two of our own starting generations sharing a
         // target after the socket has been released for the backend's bind.
         let mut skipped = Vec::new();
-        let mut ports = reserved.lock().unwrap();
         for _ in 0..32 {
             let socket = reserve(0)?;
             let port = socket.local_addr()?.as_socket_ipv4().unwrap().port();
-            if !ports.contains(&port) {
+            if !ports.configured.contains(&port) && !ports.active.contains_key(&port) {
                 socket.listen(1)?;
-                ports.insert(port);
+                ports.active.insert(port, service.name.clone());
                 return Ok(Self {
                     port,
-                    dynamic: Some(reserved.clone()),
+                    reservation: Some(reserved.clone()),
                 });
             }
             skipped.push(socket);
@@ -80,14 +90,14 @@ impl Target {
     }
 
     pub fn keep_reserved(&mut self) {
-        self.dynamic = None;
+        self.reservation = None;
     }
 }
 
 impl Drop for Target {
     fn drop(&mut self) {
-        if let Some(ports) = &self.dynamic {
-            ports.lock().unwrap().remove(&self.port);
+        if let Some(ports) = &self.reservation {
+            ports.lock().unwrap().active.remove(&self.port);
         }
     }
 }

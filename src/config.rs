@@ -11,7 +11,7 @@ use std::{
 pub const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const MAX_SECONDS: u64 = 365 * 24 * 60 * 60;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Service {
     pub name: String,
     pub listen: SocketAddr,
@@ -64,14 +64,17 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, message.into())
 }
 
-pub fn load() -> io::Result<Vec<Service>> {
+pub fn path() -> io::Result<PathBuf> {
     let dir = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
         .ok_or_else(|| invalid("HOME is unset and XDG_CONFIG_HOME is not absolute"))?;
-    let path = dir.join("lazy/services.toml");
-    let data = fs::read_to_string(&path)
+    Ok(dir.join("lazy/services.toml"))
+}
+
+pub fn load(path: &std::path::Path) -> io::Result<Vec<Service>> {
+    let data = fs::read_to_string(path)
         .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))?;
     parse(&data).map_err(|error| invalid(format!("{}: {error}", path.display())))
 }

@@ -1,3 +1,6 @@
+# Send SIGHUP to lazyd after saving changes. Active generations retain their
+# settings until the next start. See docs/operations.md for reload behavior.
+
 [defaults]
 bind = "127.0.0.1"
 idle = 300

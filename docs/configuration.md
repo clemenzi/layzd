@@ -2,7 +2,7 @@
 
 ## Configuration file
 
-At startup the daemon reads `$XDG_CONFIG_HOME/lazy/services.toml` when `XDG_CONFIG_HOME` is an absolute path. Otherwise it reads `$HOME/.config/lazy/services.toml`. Startup fails if neither location can be determined or the selected file cannot be read. The file is parsed once. Restart the daemon to apply changes.
+At startup the daemon reads `$XDG_CONFIG_HOME/lazy/services.toml` when `XDG_CONFIG_HOME` is an absolute path. Otherwise it reads `$HOME/.config/lazy/services.toml`. Startup fails if neither location can be determined or the selected file cannot be read. Send `SIGHUP` to reload the same file. See [reload behavior](operations.md#reload-configuration).
 
 ## Structure and inheritance
 
@@ -62,7 +62,7 @@ A backend using dynamic ports must bind to the supplied `HOST` and `PORT`. A fix
 
 ## Validation
 
-- Unknown fields, malformed TOML and missing mandatory fields cause startup to fail. TOML errors report the line and category without including raw values.
+- Unknown fields, malformed TOML and missing mandatory fields cause startup or configuration reload to fail. TOML errors report the line and category without including raw values.
 - Only literal IP addresses are accepted for `bind`.
 - Public listener addresses must be unique, fixed targets must be distinct, and fixed targets cannot overlap public listeners that bind IPv4 loopback or a compatible wildcard address. All public sockets must bind successfully before traffic is accepted.
 - Durations are integer seconds, bounded by 31,536,000 (365 days). Only `idle` accepts zero.

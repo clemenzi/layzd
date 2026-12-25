@@ -20,7 +20,7 @@ flowchart LR
 
 | Module | Responsibility |
 | --- | --- |
-| [main.rs](../src/main.rs) | Load configuration, reserve configured ports, bind all listeners, start supervisors and coordinate shutdown signals |
+| [main.rs](../src/main.rs) | Load configuration, reserve configured ports, bind all listeners, start supervisors and coordinate reload and shutdown signals |
 | [config.rs](../src/config.rs) | Deserialize TOML, resolve defaults, validate values and address conflicts |
 | [service.rs](../src/service.rs) | Per-service lifecycle, connection admission, readiness, idle scheduling, shutdown and generation ownership |
 | [process.rs](../src/process.rs) | Private target allocation, child process groups, helper execution, signals, reaping and stop confirmation |
@@ -29,9 +29,9 @@ flowchart LR
 
 ## Resource ownership
 
-Each supervisor owns its public listener and waiting connection queue. An active generation owns its private target reservation, start-command group, health helper, IPC listener and relay task set. This scopes client completions, IPC locks and helper cleanup to one generation.
+Each supervisor owns its waiting connection queue and shares its current public listener with the daemon. A watch channel publishes validated configuration changes, listener replacements and removals. Each generation keeps the service settings it started with until cleanup finishes. An active generation owns its private target reservation, start-command group, health helper, IPC listener and relay task set. This scopes client completions, IPC locks and helper cleanup to one generation.
 
-Configured targets and public ports overlapping IPv4 loopback are reserved globally in a shared set. Dynamic targets are added when selected and normally removed when the generation is dropped. A failed cleanup retains the dynamic reservation.
+Configured targets and public ports overlapping IPv4 loopback are reserved globally. Active fixed and dynamic targets are tracked independently so a reload cannot assign another service a port reserved by a live generation. Targets are normally released when the generation is dropped. Failed cleanup retains the reservation.
 
 Child groups are observed with `waitid` and `WNOWAIT`, keeping the exited leader unreaped until group signalling is finished. This prevents reuse of the leader's numeric PID during cleanup. macOS additionally handles an ambiguous EPERM result for exited process groups by checking group members with libproc.
 
