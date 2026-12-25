@@ -237,7 +237,14 @@ fn socket_cleanup_and_stale_restart_preserve_live_listener() {
     let mut daemon = dir.ready_daemon();
     let empty = "{\"version\":1,\"services\":[]}\n";
     assert_eq!(request(&path, b"STATUS 1\n"), empty);
-    let mut duplicate = dir.daemon();
+    // Use a separate config directory so the runtime lock does not mask
+    // the independent status socket lock.
+    let other_dir = TestDir::new();
+    other_dir.write(&format!(
+        "status_socket = {:?}\n[services]\n",
+        path.to_str().unwrap()
+    ));
+    let mut duplicate = other_dir.daemon();
     duplicate.log("status directory already in use");
     assert!(!duplicate.exit().success());
     assert_eq!(request(&path, b"STATUS 1\n"), empty);

@@ -31,7 +31,7 @@ Every configured service appears once, including services which have never start
 | Field | Meaning |
 | --- | --- |
 | `name` | Configured service name |
-| `state` | `stopped`, `starting`, `running`, `stopping` `cooldown` or `failed` (cleanup or recovery could not be confirmed) |
+| `state` | `stopped`, `starting`, `running`, `stopping`, `cooldown` or `failed` (cleanup or recovery could not be confirmed) |
 | `backend_port` | Selected backend port, or `null` when no generation is tracked |
 | `managed_pid` | Managed start-process PID, or `null` if unknown or reaped (e.g. detached backend). During stopping it identifies the generation being cleaned up and may already have exited |
 | `active_clients` | Number of admitted TCP relays tracked by the supervisor |
