@@ -19,7 +19,7 @@ The `ps` and `footprint` samples refer to the daemon PID. RSS and physical footp
 
 ```sh
 hyperfine --warmup 3 --runs 10 'python3 bench/run.py --startup-only'
-wc -c < target/release/layzd
+wc -c < target/release/lazyd
 ```
 
 ## HTTP with wrk and TCP with iperf3
@@ -43,7 +43,7 @@ target = 39084
 command = ["iperf3", "-s", "-B", "127.0.0.1", "-p", "39084"]
 ```
 
-In one shell, set `XDG_CONFIG_HOME` to the temporary directory containing `lazy/services.toml` and start `./target/release/layzd`. In another shell, wait for the readiness log, warm up the backends through the public ports and record their versions.
+In one shell, set `XDG_CONFIG_HOME` to the temporary directory containing `lazy/services.toml` and start `./target/release/lazyd`. In another shell, wait for the readiness log, warm up the backends through the public ports and record their versions.
 
 ```sh
 curl -fsS http://127.0.0.1:39081/index.html > /dev/null

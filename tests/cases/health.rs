@@ -14,13 +14,13 @@ fn detached(dir: &TestDir, public: u16, options: &str, env: &[(&str, &str)]) -> 
         &format!("foreground = false\n{}\n{options}", custom_stop()),
         env,
     )
-    .replace("LAYZD_FIXTURE = \"server\"", "LAYZD_FIXTURE = \"launcher\"")
+    .replace("LAZYD_FIXTURE = \"server\"", "LAZYD_FIXTURE = \"launcher\"")
 }
 
 fn healthcheck() -> String {
     // Override the inherited fixture mode for this helper.
     format!(
-        "healthcheck = [\"env\", \"LAYZD_FIXTURE=health\", {}",
+        "healthcheck = [\"env\", \"LAZYD_FIXTURE=health\", {}",
         &fixture_command()[1..]
     )
 }

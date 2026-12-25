@@ -21,7 +21,7 @@ use tokio::{
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     if let Err(error) = run().await {
-        eprintln!("layzd: {error}");
+        eprintln!("lazyd: {error}");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
@@ -59,7 +59,7 @@ async fn run() -> io::Result<()> {
     for (service, listener) in listeners {
         tasks.spawn(Supervisor::new(service, listener, receiver.clone(), reserved.clone()).run());
     }
-    eprintln!("layzd: ready ({} TCP listeners)", tasks.len());
+    eprintln!("lazyd: ready ({} TCP listeners)", tasks.len());
     let mut result = Ok(());
     tokio::select! {
         _ = interrupt.recv() => {}
@@ -68,7 +68,7 @@ async fn run() -> io::Result<()> {
             result = completed.map_err(io::Error::other).and_then(|result| result);
         }
     }
-    eprintln!("layzd: shutting down");
+    eprintln!("lazyd: shutting down");
     shutdown.send_replace(());
     while let Some(completed) = tasks.join_next().await {
         if let Err(error) = completed

@@ -61,7 +61,7 @@ def wait_log(messages, fragment):
 
 @contextlib.contextmanager
 def daemon(binary, document, capture_stops=False):
-    with tempfile.TemporaryDirectory(prefix="layzd-bench-") as directory:
+    with tempfile.TemporaryDirectory(prefix="lazyd-bench-") as directory:
         path = Path(directory) / "lazy"
         path.mkdir()
         (path / "services.toml").write_text(document, encoding="utf-8")
@@ -75,7 +75,7 @@ def daemon(binary, document, capture_stops=False):
 
         def read_logs():
             for line in child.stderr:
-                if "layzd: ready" in line or (capture_stops and "stopped generation" in line):
+                if "lazyd: ready" in line or (capture_stops and "stopped generation" in line):
                     messages.put(line)
                 if "failed" in line:
                     print(line.rstrip(), file=sys.stderr)
@@ -83,7 +83,7 @@ def daemon(binary, document, capture_stops=False):
         reader = threading.Thread(target=read_logs)
         reader.start()
         try:
-            wait_log(messages, "layzd: ready")
+            wait_log(messages, "lazyd: ready")
             yield child.pid, (time.perf_counter() - started) * 1000, messages
         finally:
             if child.poll() is None:
@@ -180,7 +180,7 @@ def throughput(port, size, concurrency):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, default=ROOT / "target/release/layzd")
+    parser.add_argument("--binary", type=Path, default=ROOT / "target/release/lazyd")
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--idle-seconds", type=float, default=2)
     parser.add_argument("--latency-requests", type=int, default=500)

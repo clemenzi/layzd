@@ -33,7 +33,7 @@ pub fn run(mode: &str) {
             let _ = fs::remove_file(dir.join("pid"));
             let _child = Command::new(env::current_exe().unwrap())
                 .args(["--exact", "fixture_entry", "--nocapture"])
-                .env("LAYZD_FIXTURE", "server")
+                .env("LAZYD_FIXTURE", "server")
                 .process_group(0)
                 .stdin(Stdio::null())
                 .spawn()
@@ -114,7 +114,7 @@ pub fn run(mode: &str) {
                 Some(
                     Command::new(env::current_exe().unwrap())
                         .args(["--exact", "fixture_entry", "--nocapture"])
-                        .env("LAYZD_FIXTURE", "descendant")
+                        .env("LAZYD_FIXTURE", "descendant")
                         .stdin(Stdio::null())
                         .spawn()
                         .unwrap(),

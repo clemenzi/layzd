@@ -12,14 +12,14 @@ mod shutdown;
 
 #[test]
 fn fixture_entry() {
-    if let Some(mode) = std::env::var_os("LAYZD_FIXTURE") {
+    if let Some(mode) = std::env::var_os("LAZYD_FIXTURE") {
         common::fixture::run(mode.to_str().unwrap());
     }
 }
 
 #[test]
 fn fixture_stop() {
-    if std::env::var_os("LAYZD_FIXTURE").is_some() {
+    if std::env::var_os("LAZYD_FIXTURE").is_some() {
         common::fixture::run("stop");
     }
 }

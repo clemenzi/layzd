@@ -1,6 +1,6 @@
-# layzd
+# lazyd
 
-`layzd` starts local TCP services on demand. It keeps public ports open, starts a single backend instance on the first connection, forwards TCP traffic, and stops the backend when the idle timer expires. The daemon runs in the foreground on a Tokio event loop.
+`lazyd` starts local TCP services on demand. It keeps public ports open, starts a single backend instance on the first connection, forwards TCP traffic, and stops the backend when the idle timer expires. The daemon runs in the foreground on a Tokio event loop.
 
 ## Build and startup
 
@@ -8,7 +8,7 @@
 cargo build --locked --release
 mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/lazy"
 cp config.example.toml "${XDG_CONFIG_HOME:-$HOME/.config}/lazy/services.toml"
-./target/release/layzd
+./target/release/lazyd
 ```
 
 Leave `XDG_CONFIG_HOME` unset or set it to an absolute path for the commands above. The daemon reads `$XDG_CONFIG_HOME/lazy/services.toml` when it is absolute and nonempty; otherwise it reads `$HOME/.config/lazy/services.toml`. Adapt the example to commands and directories on your host and restart the daemon after changes. The binary uses standard system libraries. The minimum declared and tested Rust version is **1.100.1**.

@@ -77,7 +77,7 @@ impl TestDir {
     }
 
     pub fn run(&self, configure: impl FnOnce(&mut Command)) -> Daemon {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_layzd"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_lazyd"));
         command
             .env("XDG_CONFIG_HOME", self.root.path())
             .stdin(Stdio::null())
@@ -98,7 +98,7 @@ impl TestDir {
         fs::create_dir_all(&dir).unwrap();
         let command = fixture_command();
         let mut env = format!(
-            "LAYZD_FIXTURE = \"server\", FIXTURE_DIR = {:?}",
+            "LAZYD_FIXTURE = \"server\", FIXTURE_DIR = {:?}",
             dir.to_str().unwrap()
         );
         for (key, value) in fixture_options {
@@ -191,7 +191,7 @@ impl Daemon {
     }
 
     pub fn ready(&mut self) {
-        self.log("layzd: ready");
+        self.log("lazyd: ready");
     }
 
     pub fn signal(&self, signal: Signal) {
