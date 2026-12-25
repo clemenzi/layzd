@@ -26,6 +26,8 @@ After saving changes to the TOML, send `SIGHUP` to the running daemon's PID. The
 - Listener address changes take effect after a successful reload. Existing relays continue on the active backend. Changes to commands, environment, target ports, health checks and other generation settings take effect the next time the service starts.
 - Invalid configurations or conflicting listeners leave the previous configuration active. If an address is still reserved by a running or stopping service, retry the reload after that service has been removed and cleaned up. Re-adding a service that is still cleaning up is also rejected until cleanup completes.
 
+Removing a failed service does not shut down unrelated services. An unresolved cleanup or recovery failure is retained for the remainder of the daemon run, so re-adding that service rejects demand until the daemon is restarted after operator verification. The daemon still exits nonzero on eventual shutdown to report the unresolved failure.
+
 Reload and graceful shutdown are serialized. Signal delivery requests a reload; check the daemon log to confirm it succeeded.
 
 ## Log messages

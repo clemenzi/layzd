@@ -167,3 +167,39 @@ fn reload_cannot_steal_an_active_generations_reserved_port() {
     round_trip(&mut held, b"original generation starts");
     assert!(daemon.shutdown().success());
 }
+
+#[test]
+fn removing_failed_service_keeps_unrelated_services_running() {
+    let dir = TestDir::new();
+    let healthy = port();
+    let failed = port();
+    let good = dir.service("healthy", healthy, "idle = 60", &[]);
+    let bad = dir.service(
+        "failed",
+        failed,
+        &format!("idle = 0\nstop_timeout = 1\n{}", custom_stop()),
+        &[("STOP_FAIL", "1")],
+    );
+    dir.write(&(good.clone() + &bad));
+    let mut daemon = dir.ready_daemon();
+    let mut held = connection(healthy);
+    round_trip(&mut held, b"before failure");
+    round_trip(&mut connection(failed), b"failed service");
+    daemon.log("failed: cleanup failed");
+
+    dir.write(&good);
+    daemon.signal(Signal::SIGHUP);
+    daemon.log("configuration reloaded");
+    daemon.log("failed: retired after failure");
+    absent(failed);
+    round_trip(&mut held, b"healthy after removing failed service");
+
+    dir.write(&(good + &bad));
+    daemon.signal(Signal::SIGHUP);
+    daemon.log("configuration reloaded");
+    closed(&mut connection(failed));
+    assert_eq!(dir.count("failed", "start "), 1);
+    round_trip(&mut held, b"healthy after re-adding failed service");
+    assert_eq!(dir.count("healthy", "start "), 1);
+    assert!(!daemon.shutdown().success());
+}

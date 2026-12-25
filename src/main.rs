@@ -107,7 +107,14 @@ async fn run() -> io::Result<()> {
             }
             Some(completed) = tasks.join_next() => {
                 match completed {
-                    Ok((name, Ok(()))) if retiring.remove(&name) => continue,
+                    Ok((name, outcome)) if retiring.remove(&name) => {
+                        if let Err(error) = outcome {
+                            eprintln!("{name}: retired after failure: {error}");
+                            support.blocked.insert(name, io::Error::other(error.to_string()));
+                            result = Err(error);
+                        }
+                        continue;
+                    }
                     Ok((_, Err(error))) => result = Err(error),
                     Err(error) => result = Err(io::Error::other(error)),
                     Ok(_) => result = Err(io::Error::other("supervisor exited unexpectedly")),
