@@ -1,6 +1,6 @@
 use serde::Deserialize;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     env, fs,
     io::{self, ErrorKind},
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -14,6 +14,7 @@ const MAX_SECONDS: u64 = 365 * 24 * 60 * 60;
 #[derive(Debug)]
 pub struct Service {
     pub name: String,
+    pub depends_on: Vec<String>,
     pub listen: SocketAddr,
     pub target: Option<u16>,
     pub command: Vec<String>,
@@ -35,6 +36,7 @@ pub struct Service {
 #[serde(deny_unknown_fields)]
 struct Settings {
     port: Option<u16>,
+    depends_on: Option<Vec<String>>,
     command: Option<Vec<String>>,
     bind: Option<IpAddr>,
     target: Option<u16>,
@@ -96,8 +98,10 @@ fn parse(data: &str) -> io::Result<Vec<Service>> {
         .unwrap_or("syntax or field value");
         invalid(format!("invalid TOML configuration on line {line}: {kind}"))
     })?;
-    if defaults.port.is_some() || defaults.command.is_some() {
-        return Err(invalid("port and command belong in a service table"));
+    if defaults.port.is_some() || defaults.command.is_some() || defaults.depends_on.is_some() {
+        return Err(invalid(
+            "port, command and depends_on belong in a service table",
+        ));
     }
     defaults
         .validate()
@@ -140,7 +144,56 @@ fn parse(data: &str) -> io::Result<Vec<Service>> {
             "backend target {port} conflicts with a public listener"
         )));
     }
+    validate_dependencies(&result)?;
     Ok(result)
+}
+
+fn validate_dependencies(services: &[Service]) -> io::Result<()> {
+    let mut remaining: HashMap<_, _> = services
+        .iter()
+        .map(|service| (service.name.as_str(), service.depends_on.len()))
+        .collect();
+    let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
+    for service in services {
+        let mut seen = HashSet::new();
+        for dependency in &service.depends_on {
+            if dependency == &service.name || !remaining.contains_key(dependency.as_str()) {
+                return Err(invalid(format!(
+                    "{}: invalid dependency {dependency}",
+                    service.name
+                )));
+            }
+            if !seen.insert(dependency) {
+                return Err(invalid(format!(
+                    "{}: duplicate dependency {dependency}",
+                    service.name
+                )));
+            }
+            dependents
+                .entry(dependency)
+                .or_default()
+                .push(&service.name);
+        }
+    }
+    let mut ready: Vec<_> = remaining
+        .iter()
+        .filter_map(|(&name, &count)| (count == 0).then_some(name))
+        .collect();
+    let mut visited = 0;
+    while let Some(name) = ready.pop() {
+        visited += 1;
+        for dependent in dependents.remove(name).into_iter().flatten() {
+            let count = remaining.get_mut(dependent).unwrap();
+            *count -= 1;
+            if *count == 0 {
+                ready.push(dependent);
+            }
+        }
+    }
+    if visited != services.len() {
+        return Err(invalid("service dependency cycle"));
+    }
+    Ok(())
 }
 
 impl Settings {
@@ -208,6 +261,7 @@ impl Settings {
         }
         Ok(Service {
             name: name.into(),
+            depends_on: self.depends_on.unwrap_or_default(),
             listen: SocketAddr::new(
                 self.bind.or(defaults.bind).unwrap_or(LOOPBACK.into()),
                 self.port.ok_or_else(|| invalid("missing port"))?,

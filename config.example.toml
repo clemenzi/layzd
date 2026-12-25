@@ -14,6 +14,8 @@ healthcheck_retries = 3
 port = 8080
 command = ["node", "server.js"]
 cwd = "/Users/vcz/Projects/cinema"
+# Wait for the postgres service below to be ready and hold it while cinema runs.
+depends_on = ["postgres"]
 
 # The legacy server must listen on 127.0.0.1:3001.
 [services.transcription]

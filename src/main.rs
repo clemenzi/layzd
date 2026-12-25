@@ -1,4 +1,5 @@
 mod config;
+mod dependency;
 mod ipc;
 mod process;
 mod proxy;
@@ -6,7 +7,7 @@ mod service;
 
 use service::Supervisor;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io,
     process::ExitCode,
     sync::{Arc, Mutex},
@@ -56,9 +57,33 @@ async fn run() -> io::Result<()> {
 
     let (shutdown, receiver) = watch::channel(());
     let mut tasks = JoinSet::new();
-    for (service, listener) in listeners {
-        tasks.spawn(Supervisor::new(service, listener, receiver.clone(), reserved.clone()).run());
+    let mut handles = HashMap::new();
+    let mut requests = HashMap::new();
+    for (service, _) in &listeners {
+        let (handle, mailbox) = dependency::Requests::new(service.name.clone(), listeners.len());
+        handles.insert(service.name.clone(), handle);
+        requests.insert(service.name.clone(), mailbox);
     }
+    for (service, listener) in listeners {
+        let dependencies = service
+            .depends_on
+            .iter()
+            .map(|name| handles[name].clone())
+            .collect();
+        let mailbox = requests.remove(&service.name).unwrap();
+        tasks.spawn(
+            Supervisor::new(
+                service,
+                listener,
+                receiver.clone(),
+                reserved.clone(),
+                dependencies,
+                mailbox,
+            )
+            .run(),
+        );
+    }
+    drop(handles);
     eprintln!("lazyd: ready ({} TCP listeners)", tasks.len());
     let mut result = Ok(());
     tokio::select! {

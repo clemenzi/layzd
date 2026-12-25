@@ -8,7 +8,7 @@ At startup the daemon reads `$XDG_CONFIG_HOME/lazy/services.toml` when `XDG_CONF
 
 Each service is declared as a `[services.name]` table. Names must contain one or more ASCII letters, digits, underscores or hyphens. The service must specify its own `port` and `command`.
 
-Optional settings may be defined in `[defaults]` and overridden in individual service tables. Array values and the entire `env` map are replaced when overridden.
+Optional settings other than `depends_on` may be defined in `[defaults]` and overridden in individual service tables. Array values and the entire `env` map are replaced when overridden.
 
 ```toml
 [defaults]
@@ -41,8 +41,9 @@ The web service inherits the timeouts. Its explicit environment map contains onl
 | `healthcheck_interval` | 10 | Seconds between runtime probes |
 | `healthcheck_timeout` | 2 | Maximum seconds for an individual health probe, plus process cleanup if needed |
 | `healthcheck_retries` | 3 | Consecutive runtime failures before stopping the backend |
-| `idle` | 300 | Seconds without clients or IPC locks. Zero stops immediately when idle |
-| `startup_timeout` | 30 | Seconds for startup and readiness, also used for connections waiting during shutdown and relay connection attempts |
+| `depends_on` | `[]` | Names of services required for this service to start and run |
+| `idle` | 300 | Seconds without clients, IPC locks or dependent generations. Zero stops immediately when idle |
+| `startup_timeout` | 30 | Seconds for dependency acquisition, startup and readiness, also used for connections waiting during shutdown and relay connection attempts |
 | `stop_timeout` | 5 | Seconds for graceful shutdown, plus possible cleanup time |
 | `max_connections` | 128 | Maximum waiting or relayed clients per service |
 
@@ -70,5 +71,6 @@ A backend using dynamic ports must bind to the supplied `HOST` and `PORT`. A fix
 - Commands require a nonempty executable and NUL-free arguments. Working directories must be NUL-free.
 - Environment keys must be nonempty and contain neither an equals sign nor a NUL. Values must be strings without NUL characters. `PORT`, `HOST` and `LAZY_SOCKET` are reserved.
 - `foreground = false` requires `stop`.
+- `depends_on` belongs in a service table. Each entry must name a different configured service. Duplicate entries, self-dependencies and cycles are rejected.
 
 See the [complete sample file](../config.example.toml), [examples](examples.md), [networking](networking.md) and [health checks](health-checks.md).

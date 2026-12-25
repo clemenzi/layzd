@@ -1,5 +1,6 @@
 use crate::{
     config::Service,
+    dependency::{Dependency, Requests},
     ipc::Ipc,
     process::{self, Group, ReservedPorts, Target},
     proxy,
@@ -24,6 +25,8 @@ struct Generation {
     helper: Option<Group>,
     ipc: Ipc,
     relays: JoinSet<()>,
+    dependencies: JoinSet<()>,
+    dependents: watch::Sender<()>,
 }
 
 impl Generation {
@@ -38,6 +41,8 @@ pub struct Supervisor {
     listener: Option<TcpListener>,
     shutdown: watch::Receiver<()>,
     reserved: ReservedPorts,
+    dependencies: Vec<Dependency>,
+    requests: Requests,
     waiting: VecDeque<Waiting>,
     generation: u64,
     accept_after: Instant,
@@ -49,12 +54,16 @@ impl Supervisor {
         listener: TcpListener,
         shutdown: watch::Receiver<()>,
         reserved: ReservedPorts,
+        dependencies: Vec<Dependency>,
+        requests: Requests,
     ) -> Self {
         Self {
             service,
             listener: Some(listener),
             shutdown,
             reserved,
+            dependencies,
+            requests,
             waiting: VecDeque::new(),
             generation: 0,
             accept_after: Instant::now(),
@@ -64,24 +73,45 @@ impl Supervisor {
     pub async fn run(mut self) -> io::Result<()> {
         loop {
             expire_waiting(&mut self.waiting);
+            self.requests.prune();
             if self.listener.is_none() || self.shutdown.has_changed().unwrap_or(true) {
                 return Ok(());
             }
             // STOPPED. No deadline or background task until demand arrives.
-            if self.waiting.is_empty() {
+            if self.waiting.is_empty() && self.requests.is_empty() {
                 tokio::select! {
                     _ = self.shutdown.changed() => return Ok(()),
                     result = accept(&self.listener, self.accept_after) => self.enqueue(result),
+                    request = self.requests.next() => self.requests.queue(request),
                 }
                 continue;
             }
 
             let startup_deadline = Instant::now() + self.service.startup_timeout;
-            let mut generation = match self.spawn() {
+            let mut dependencies = JoinSet::new();
+            match self
+                .acquire_dependencies(&mut dependencies, startup_deadline)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    dependencies.shutdown().await;
+                    continue;
+                }
+                Err(error) => {
+                    eprintln!("{}: dependency startup failed: {error}", self.service.name);
+                    self.waiting.clear();
+                    self.requests.reject();
+                    dependencies.shutdown().await;
+                    continue;
+                }
+            }
+            let mut generation = match self.spawn(dependencies) {
                 Ok(generation) => generation,
                 Err(error) => {
                     eprintln!("{}: could not start backend: {error}", self.service.name);
                     self.waiting.clear();
+                    self.requests.reject();
                     continue;
                 }
             };
@@ -90,6 +120,7 @@ impl Supervisor {
             // Completion from its relays or IPC peers cannot reach the next one.
             match self.starting(&mut generation, startup_deadline).await {
                 Ok(true) => {
+                    self.requests.ready(&generation.dependents);
                     while let Some(client) = self.waiting.pop_front() {
                         generation.relay(client.stream, self.service.startup_timeout);
                     }
@@ -104,9 +135,12 @@ impl Supervisor {
                         self.service.name, generation.id
                     );
                     self.waiting.clear();
+                    self.requests.reject();
                 }
             }
 
+            // Wake dependents immediately if this generation can no longer serve them.
+            generation.dependents.send_replace(());
             if let Err(error) = self.stopping(generation).await {
                 // FAILED. Keep the public listener to reject demand and do not
                 // start another generation with an unconfirmed cleanup.
@@ -115,13 +149,74 @@ impl Supervisor {
                     self.service.name
                 );
                 self.waiting.clear();
+                self.requests.reject();
                 self.reject_until_shutdown().await;
                 return Err(error);
             }
         }
     }
 
-    fn spawn(&mut self) -> io::Result<Generation> {
+    async fn acquire_dependencies(
+        &mut self,
+        leases: &mut JoinSet<()>,
+        deadline: Instant,
+    ) -> io::Result<bool> {
+        let cancelled = self.requests.cancelled.clone();
+        for dependency in &self.dependencies {
+            let acquisition = dependency.acquire();
+            tokio::pin!(acquisition);
+            loop {
+                self.requests.prune();
+                if self.waiting.is_empty() && self.requests.is_empty() {
+                    return Ok(false);
+                }
+                tokio::select! {
+                    _ = self.shutdown.changed() => {
+                        self.listener.take();
+                        self.waiting.clear();
+                        self.requests.reject();
+                        return Ok(false);
+                    }
+                    () = sleep_until(deadline) => return Err(io::Error::new(io::ErrorKind::TimedOut, "dependency readiness deadline expired")),
+                    Some(_) = leases.join_next() => return Err(io::Error::other("dependency exited during startup")),
+                    result = &mut acquisition => {
+                        let mut lease = result?;
+                        // The task keeps the lease alive until cleanup of this generation.
+                        leases.spawn(async move {
+                            let _ = lease.changed().await;
+                        });
+                        break;
+                    }
+                    result = accept(&self.listener, self.accept_after) => {
+                        if let Some(stream) = admit(result, self.waiting.len(), &self.service, &mut self.accept_after) {
+                            self.waiting.push_back(Waiting {
+                                stream,
+                                deadline: Instant::now() + self.service.startup_timeout,
+                            });
+                        }
+                    }
+                    request = self.requests.next() => self.requests.queue(request),
+                    () = cancelled.notified() => {}
+                }
+            }
+        }
+        self.requests.prune();
+        if self.waiting.is_empty() && self.requests.is_empty() {
+            return Ok(false);
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "dependency readiness deadline expired",
+            ));
+        }
+        if leases.try_join_next().is_some() {
+            return Err(io::Error::other("dependency exited during startup"));
+        }
+        Ok(true)
+    }
+
+    fn spawn(&mut self, dependencies: JoinSet<()>) -> io::Result<Generation> {
         let target = Target::select(self.service.target, &self.reserved)
             .map_err(|error| io::Error::other(format!("backend port unavailable: {error}")))?;
         let ipc = Ipc::new()?;
@@ -145,6 +240,8 @@ impl Supervisor {
             helper: None,
             ipc,
             relays: JoinSet::new(),
+            dependencies,
+            dependents: watch::channel(()).0,
         })
     }
 
@@ -164,13 +261,20 @@ impl Supervisor {
         );
         let timeout = sleep_until(deadline);
         tokio::pin!(readiness, timeout);
+        let cancelled = self.requests.cancelled.clone();
         loop {
+            self.requests.prune();
+            if self.waiting.is_empty() && self.requests.is_empty() {
+                return Ok(false);
+            }
             tokio::select! {
                 _ = self.shutdown.changed() => {
                     self.listener.take();
                     self.waiting.clear();
+                    self.requests.reject();
                     return Ok(false);
                 }
+                Some(_) = generation.dependencies.join_next() => return Err(io::Error::other("dependency exited during startup")),
                 result = wait_exit(&mut generation.group) => {
                     result?;
                     if service.foreground {
@@ -203,6 +307,8 @@ impl Supervisor {
                         });
                     }
                 }
+                request = self.requests.next() => self.requests.queue(request),
+                () = cancelled.notified() => {},
                 () = generation.ipc.next() => {
                     if let Some((reply, accepted)) = generation.ipc.apply(false) {
                         let _ = reply.send(accepted);
@@ -220,13 +326,28 @@ impl Supervisor {
         let health = proxy::monitor(service, port, &path, &mut generation.helper);
         tokio::pin!(health);
         loop {
-            let quiescent = generation.relays.is_empty() && !generation.ipc.is_busy();
+            let referenced = generation.dependents.receiver_count() > 0;
+            if self.listener.is_none() && !referenced {
+                return Ok(());
+            }
+            let quiescent =
+                generation.relays.is_empty() && !generation.ipc.is_busy() && !referenced;
             update_idle(&mut idle, quiescent, self.service.idle);
             tokio::select! {
-                _ = self.shutdown.changed() => {
+                _ = self.shutdown.changed(), if self.listener.is_some() => {
                     self.listener.take();
                     self.waiting.clear();
-                    return Ok(());
+                    self.requests.reject();
+                    generation.relays.shutdown().await;
+                }
+                Some(_) = generation.dependencies.join_next() => {
+                    return Err(io::Error::other("dependency exited while running"));
+                }
+                () = generation.dependents.closed(), if referenced => {},
+                request = self.requests.next() => {
+                    if self.listener.is_some() {
+                        let _ = request.send(generation.dependents.subscribe());
+                    }
                 }
                 result = wait_exit(&mut generation.group) => {
                     result?;
@@ -242,13 +363,13 @@ impl Supervisor {
                 Some(_) = generation.relays.join_next() => {}
                 () = generation.ipc.next() => {
                     if let Some((reply, accepted)) = generation.ipc.apply(false) {
-                        let quiescent = generation.relays.is_empty() && !generation.ipc.is_busy();
+                        let quiescent = generation.relays.is_empty() && !generation.ipc.is_busy() && generation.dependents.receiver_count() == 0;
                         update_idle(&mut idle, quiescent, self.service.idle);
                         let _ = reply.send(accepted);
                     }
                 }
                 () = at(idle) => {
-                    if generation.relays.is_empty() && !generation.ipc.is_busy() {
+                    if generation.relays.is_empty() && !generation.ipc.is_busy() && generation.dependents.receiver_count() == 0 {
                         return Ok(());
                     }
                 }
@@ -287,6 +408,12 @@ impl Supervisor {
                     _ = self.shutdown.changed(), if self.listener.is_some() => {
                         self.listener.take();
                         self.waiting.clear();
+                        self.requests.reject();
+                    }
+                    request = self.requests.next() => {
+                        if self.listener.is_some() {
+                            self.requests.queue(request);
+                        }
                     }
                     result = accept(&self.listener, self.accept_after) => {
                         if let Some(stream) = admit(result, self.waiting.len(), service, &mut self.accept_after) {
@@ -309,13 +436,15 @@ impl Supervisor {
         if result.is_err() || ipc.is_err() {
             generation.target.keep_reserved();
         }
-        result?;
-        ipc?;
-        eprintln!(
-            "{}: stopped generation {}",
-            self.service.name, generation.id
-        );
-        Ok(())
+        let result = result.and(ipc);
+        if result.is_ok() {
+            eprintln!(
+                "{}: stopped generation {}",
+                self.service.name, generation.id
+            );
+        }
+        generation.dependencies.shutdown().await;
+        result
     }
 
     async fn reject_until_shutdown(&mut self) {
@@ -323,6 +452,7 @@ impl Supervisor {
             tokio::select! {
                 _ = self.shutdown.changed() => self.close_listener(),
                 result = accept(&self.listener, self.accept_after) => { self.admit(result, self.service.max_connections); }
+                _ = self.requests.next() => {}
             }
         }
     }
@@ -343,6 +473,7 @@ impl Supervisor {
     fn close_listener(&mut self) {
         self.listener.take();
         self.waiting.clear();
+        self.requests.reject();
     }
 }
 

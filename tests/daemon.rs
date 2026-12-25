@@ -3,6 +3,8 @@ mod common;
 mod concurrency;
 #[path = "cases/config.rs"]
 mod config;
+#[path = "cases/dependency.rs"]
+mod dependency;
 #[path = "cases/health.rs"]
 mod health;
 #[path = "cases/lifecycle.rs"]
