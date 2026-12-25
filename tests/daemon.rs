@@ -9,6 +9,8 @@ mod health;
 mod lifecycle;
 #[path = "cases/shutdown.rs"]
 mod shutdown;
+#[path = "cases/status.rs"]
+mod status;
 
 #[test]
 fn fixture_entry() {

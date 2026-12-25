@@ -3,6 +3,7 @@ mod ipc;
 mod process;
 mod proxy;
 mod service;
+mod status;
 
 use service::Supervisor;
 use std::{
@@ -28,7 +29,10 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> io::Result<()> {
-    let services = config::load()?;
+    let config::Config {
+        services,
+        status_socket,
+    } = config::load()?;
     let reserved = Arc::new(Mutex::new(
         services
             .iter()
@@ -43,6 +47,14 @@ async fn run() -> io::Result<()> {
 
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
+    let status = match status_socket {
+        Some(path) => Some(
+            status::Server::bind(&path, &services)
+                .await
+                .map_err(|error| io::Error::new(error.kind(), format!("status socket: {error}")))?,
+        ),
+        None => None,
+    };
     let mut listeners = Vec::new();
     for service in services {
         let listener = TcpListener::bind(service.listen).await.map_err(|error| {
@@ -56,10 +68,17 @@ async fn run() -> io::Result<()> {
 
     let (shutdown, receiver) = watch::channel(());
     let mut tasks = JoinSet::new();
-    for (service, listener) in listeners {
-        tasks.spawn(Supervisor::new(service, listener, receiver.clone(), reserved.clone()).run());
+    let count = listeners.len();
+    for (index, (service, listener)) in listeners.into_iter().enumerate() {
+        let entry = status.as_ref().map(|status| status.entry(index));
+        tasks.spawn(
+            Supervisor::new(service, listener, receiver.clone(), reserved.clone(), entry).run(),
+        );
     }
-    eprintln!("lazyd: ready ({} TCP listeners)", tasks.len());
+    if let Some(status) = status {
+        tasks.spawn(status.run(receiver.clone()));
+    }
+    eprintln!("lazyd: ready ({count} TCP listeners)");
     let mut result = Ok(());
     tokio::select! {
         _ = interrupt.recv() => {}

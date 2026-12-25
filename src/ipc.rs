@@ -97,6 +97,10 @@ impl Ipc {
         &self.socket.path
     }
 
+    pub fn busy_count(&self) -> usize {
+        self.busy.len()
+    }
+
     pub fn is_busy(&self) -> bool {
         !self.busy.is_empty()
     }

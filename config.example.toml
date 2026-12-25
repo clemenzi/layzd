@@ -1,3 +1,6 @@
+# Optional daemon-wide, read-only status socket. Use a private directory.
+# status_socket = "/tmp/lazyd-1000/status.sock"
+
 [defaults]
 bind = "127.0.0.1"
 idle = 300

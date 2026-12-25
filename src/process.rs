@@ -122,6 +122,10 @@ impl Group {
         })
     }
 
+    pub fn pid(&self) -> Option<u32> {
+        self.child.id()
+    }
+
     fn leader(&self) -> io::Result<Pid> {
         self.child
             .id()

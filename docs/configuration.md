@@ -6,6 +6,8 @@ At startup the daemon reads `$XDG_CONFIG_HOME/lazy/services.toml` when `XDG_CONF
 
 ## Structure and inheritance
 
+The optional top-level `status_socket` setting is an absolute Unix domain socket path enabling the daemon-wide [status protocol](status.md). It is disabled by default and belongs before any table.
+
 Each service is declared as a `[services.name]` table. Names must contain one or more ASCII letters, digits, underscores or hyphens. The service must specify its own `port` and `command`.
 
 Optional settings may be defined in `[defaults]` and overridden in individual service tables. Array values and the entire `env` map are replaced when overridden.

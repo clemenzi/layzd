@@ -55,6 +55,7 @@ struct Settings {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
+    status_socket: Option<PathBuf>,
     #[serde(default)]
     defaults: Settings,
     services: BTreeMap<String, Settings>,
@@ -64,7 +65,12 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, message.into())
 }
 
-pub fn load() -> io::Result<Vec<Service>> {
+pub struct Config {
+    pub services: Vec<Service>,
+    pub status_socket: Option<PathBuf>,
+}
+
+pub fn load() -> io::Result<Config> {
     let dir = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
@@ -76,8 +82,12 @@ pub fn load() -> io::Result<Vec<Service>> {
     parse(&data).map_err(|error| invalid(format!("{}: {error}", path.display())))
 }
 
-fn parse(data: &str) -> io::Result<Vec<Service>> {
-    let File { defaults, services } = toml::from_str(data).map_err(|error| {
+fn parse(data: &str) -> io::Result<Config> {
+    let File {
+        status_socket,
+        defaults,
+        services,
+    } = toml::from_str(data).map_err(|error| {
         let line = error.span().map_or(1, |span| {
             data.as_bytes()[..span.start].split(|&b| b == b'\n').count()
         });
@@ -96,6 +106,13 @@ fn parse(data: &str) -> io::Result<Vec<Service>> {
         .unwrap_or("syntax or field value");
         invalid(format!("invalid TOML configuration on line {line}: {kind}"))
     })?;
+    if status_socket.as_ref().is_some_and(|path| {
+        !path.is_absolute()
+            || path.file_name().is_none_or(|name| name == ".status.lock")
+            || path.as_os_str().as_encoded_bytes().contains(&0)
+    }) {
+        return Err(invalid("status_socket must be an absolute socket path"));
+    }
     if defaults.port.is_some() || defaults.command.is_some() {
         return Err(invalid("port and command belong in a service table"));
     }
@@ -140,7 +157,10 @@ fn parse(data: &str) -> io::Result<Vec<Service>> {
             "backend target {port} conflicts with a public listener"
         )));
     }
-    Ok(result)
+    Ok(Config {
+        services: result,
+        status_socket,
+    })
 }
 
 impl Settings {
@@ -280,7 +300,7 @@ mod tests {
         "#,
         )
         .unwrap();
-        let normal = &services[0];
+        let normal = &services.services[0];
         assert!(normal.foreground);
         assert!(normal.healthcheck.is_none());
         assert_eq!(normal.healthcheck_interval, Duration::from_secs(10));
@@ -312,14 +332,14 @@ mod tests {
         "#,
         )
         .unwrap();
-        let detached = &services[0];
+        let detached = &services.services[0];
         assert!(!detached.foreground);
         assert_eq!(detached.stop.as_deref().unwrap(), ["stop"]);
         assert_eq!(detached.healthcheck.as_deref().unwrap(), ["health"]);
         assert_eq!(detached.healthcheck_interval, Duration::from_secs(5));
         assert_eq!(detached.healthcheck_timeout, Duration::from_secs(4));
         assert_eq!(detached.healthcheck_retries, 2);
-        let foreground = &services[1];
+        let foreground = &services.services[1];
         assert!(foreground.foreground);
         assert_eq!(foreground.healthcheck.as_deref().unwrap(), ["other"]);
         assert_eq!(foreground.healthcheck_interval, Duration::from_secs(6));

@@ -3,6 +3,7 @@ use crate::{
     ipc::Ipc,
     process::{self, Group, ReservedPorts, Target},
     proxy,
+    status::{Snapshot, State, Status},
 };
 use std::{collections::VecDeque, future::pending, io, time::Duration};
 use tokio::{
@@ -41,6 +42,7 @@ pub struct Supervisor {
     waiting: VecDeque<Waiting>,
     generation: u64,
     accept_after: Instant,
+    status: Option<Status>,
 }
 
 impl Supervisor {
@@ -49,6 +51,7 @@ impl Supervisor {
         listener: TcpListener,
         shutdown: watch::Receiver<()>,
         reserved: ReservedPorts,
+        status: Option<Status>,
     ) -> Self {
         Self {
             service,
@@ -58,6 +61,7 @@ impl Supervisor {
             waiting: VecDeque::new(),
             generation: 0,
             accept_after: Instant::now(),
+            status,
         }
     }
 
@@ -66,6 +70,9 @@ impl Supervisor {
             expire_waiting(&mut self.waiting);
             if self.listener.is_none() || self.shutdown.has_changed().unwrap_or(true) {
                 return Ok(());
+            }
+            if let Some(status) = &self.status {
+                status.publish(Snapshot::default());
             }
             // STOPPED. No deadline or background task until demand arrives.
             if self.waiting.is_empty() {
@@ -80,6 +87,7 @@ impl Supervisor {
             let mut generation = match self.spawn() {
                 Ok(generation) => generation,
                 Err(error) => {
+                    self.failure("start_failed");
                     eprintln!("{}: could not start backend: {error}", self.service.name);
                     self.waiting.clear();
                     continue;
@@ -99,6 +107,11 @@ impl Supervisor {
                 }
                 Ok(false) => {}
                 Err(error) => {
+                    self.failure(if error.kind() == io::ErrorKind::TimedOut {
+                        "startup_timeout"
+                    } else {
+                        "startup_failed"
+                    });
                     eprintln!(
                         "{}: generation {} startup failed: {error}",
                         self.service.name, generation.id
@@ -107,6 +120,7 @@ impl Supervisor {
                 }
             }
 
+            let port = generation.target.port();
             if let Err(error) = self.stopping(generation).await {
                 // FAILED. Keep the public listener to reject demand and do not
                 // start another generation with an unconfirmed cleanup.
@@ -115,6 +129,14 @@ impl Supervisor {
                     self.service.name
                 );
                 self.waiting.clear();
+                self.failure("cleanup_failed");
+                if let Some(status) = &self.status {
+                    status.publish(Snapshot {
+                        state: State::Failed,
+                        backend_port: Some(port),
+                        ..Snapshot::default()
+                    });
+                }
                 self.reject_until_shutdown().await;
                 return Err(error);
             }
@@ -165,6 +187,16 @@ impl Supervisor {
         let timeout = sleep_until(deadline);
         tokio::pin!(readiness, timeout);
         loop {
+            if let Some(status) = &self.status {
+                status.publish(Snapshot {
+                    state: State::Starting,
+                    backend_port: Some(generation.target.port()),
+                    managed_pid: generation.group.as_ref().and_then(Group::pid),
+                    queued_clients: self.waiting.len(),
+                    busy_locks: generation.ipc.busy_count(),
+                    ..Snapshot::default()
+                });
+            }
             tokio::select! {
                 _ = self.shutdown.changed() => {
                     self.listener.take();
@@ -222,6 +254,17 @@ impl Supervisor {
         loop {
             let quiescent = generation.relays.is_empty() && !generation.ipc.is_busy();
             update_idle(&mut idle, quiescent, self.service.idle);
+            if let Some(status) = &self.status {
+                status.publish(Snapshot {
+                    state: State::Running,
+                    backend_port: Some(port),
+                    managed_pid: generation.group.as_ref().and_then(Group::pid),
+                    active_clients: generation.relays.len(),
+                    busy_locks: generation.ipc.busy_count(),
+                    idle_at: idle,
+                    ..Snapshot::default()
+                });
+            }
             tokio::select! {
                 _ = self.shutdown.changed() => {
                     self.listener.take();
@@ -229,11 +272,20 @@ impl Supervisor {
                     return Ok(());
                 }
                 result = wait_exit(&mut generation.group) => {
-                    result?;
+                    if let Err(error) = result {
+                        self.failure("monitor_failed");
+                        return Err(error);
+                    }
+                    self.failure("backend_exited");
                     eprintln!("{}: generation {} exited while running", self.service.name, generation.id);
                     return Ok(());
                 }
-                result = &mut health => return result,
+                result = &mut health => {
+                    if result.is_err() {
+                        self.failure("health_failed");
+                    }
+                    return result;
+                }
                 result = accept(&self.listener, self.accept_after) => {
                     if let Some(stream) = admit(result, generation.relays.len(), service, &mut self.accept_after) {
                         generation.relays.spawn(proxy::relay(stream, port, service.startup_timeout));
@@ -261,6 +313,19 @@ impl Supervisor {
             "{}: stopping generation {}",
             self.service.name, generation.id
         );
+        let managed_pid = generation.group.as_ref().and_then(Group::pid);
+        let port = generation.target.port();
+        if let Some(status) = &self.status {
+            status.publish(Snapshot {
+                state: State::Stopping,
+                backend_port: Some(port),
+                managed_pid,
+                active_clients: generation.relays.len(),
+                queued_clients: self.waiting.len(),
+                busy_locks: generation.ipc.busy_count(),
+                ..Snapshot::default()
+            });
+        }
         generation.relays.shutdown().await;
 
         let path = generation.ipc.path().to_path_buf();
@@ -282,6 +347,16 @@ impl Supervisor {
             tokio::pin!(stop);
             loop {
                 expire_waiting(&mut self.waiting);
+                if let Some(status) = &self.status {
+                    status.publish(Snapshot {
+                        state: State::Stopping,
+                        backend_port: Some(port),
+                        managed_pid,
+                        queued_clients: self.waiting.len(),
+                        busy_locks: generation.ipc.busy_count(),
+                        ..Snapshot::default()
+                    });
+                }
                 tokio::select! {
                     result = &mut stop => break result,
                     _ = self.shutdown.changed(), if self.listener.is_some() => {
@@ -324,6 +399,12 @@ impl Supervisor {
                 _ = self.shutdown.changed() => self.close_listener(),
                 result = accept(&self.listener, self.accept_after) => { self.admit(result, self.service.max_connections); }
             }
+        }
+    }
+
+    fn failure(&self, category: &'static str) {
+        if let Some(status) = &self.status {
+            status.failure(category);
         }
     }
 
