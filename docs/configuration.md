@@ -2,13 +2,15 @@
 
 ## Configuration file
 
-At startup the daemon reads `$XDG_CONFIG_HOME/lazy/services.toml` when `XDG_CONFIG_HOME` is an absolute path. Otherwise it reads `$HOME/.config/lazy/services.toml`. Startup fails if neither location can be determined or the selected file cannot be read. The file is parsed once. Restart the daemon to apply changes.
+At startup the daemon reads `$XDG_CONFIG_HOME/lazy/services.toml` when `XDG_CONFIG_HOME` is an absolute path. Otherwise it reads `$HOME/.config/lazy/services.toml`. Startup fails if neither location can be determined or the selected file cannot be read. Send `SIGHUP` to reload the same file. See [reload behavior](operations.md#reload-configuration).
 
 ## Structure and inheritance
 
+The optional top-level `status_socket` setting is an absolute Unix domain socket path enabling the daemon-wide [status protocol](status.md). It is disabled by default and belongs before any table.
+
 Each service is declared as a `[services.name]` table. Names must contain one or more ASCII letters, digits, underscores or hyphens. The service must specify its own `port` and `command`.
 
-Optional settings may be defined in `[defaults]` and overridden in individual service tables. Array values and the entire `env` map are replaced when overridden.
+Optional settings other than `depends_on` may be defined in `[defaults]` and overridden in individual service tables. Array values and the entire `env` map are replaced when overridden.
 
 ```toml
 [defaults]
@@ -41,9 +43,13 @@ The web service inherits the timeouts. Its explicit environment map contains onl
 | `healthcheck_interval` | 10 | Seconds between runtime probes |
 | `healthcheck_timeout` | 2 | Maximum seconds for an individual health probe, plus process cleanup if needed |
 | `healthcheck_retries` | 3 | Consecutive runtime failures before stopping the backend |
-| `idle` | 300 | Seconds without clients or IPC locks. Zero stops immediately when idle |
-| `startup_timeout` | 30 | Seconds for startup and readiness, also used for connections waiting during shutdown and relay connection attempts |
+| `depends_on` | `[]` | Names of services required for this service to start and run |
+| `idle` | 300 | Seconds without clients, IPC locks or dependent generations. Zero stops immediately when idle |
+| `startup_timeout` | 30 | Seconds for dependency acquisition, startup and readiness, also used for connections waiting during shutdown and relay connection attempts |
 | `stop_timeout` | 5 | Seconds for graceful shutdown, plus possible cleanup time |
+| `failure_cooldown` | 0 | Initial cooldown in seconds after a failed startup or unexpected backend failure. Zero disables cooldown |
+| `failure_cooldown_max` | 60 | Maximum cooldown in seconds |
+| `failure_cooldown_reset` | 30 | Seconds of running after readiness required to reset failure backoff |
 | `max_connections` | 128 | Maximum waiting or relayed clients per service |
 
 ## Command execution
@@ -62,13 +68,14 @@ A backend using dynamic ports must bind to the supplied `HOST` and `PORT`. A fix
 
 ## Validation
 
-- Unknown fields, malformed TOML and missing mandatory fields cause startup to fail. TOML errors report the line and category without including raw values.
+- Unknown fields, malformed TOML and missing mandatory fields cause startup or configuration reload to fail. TOML errors report the line and category without including raw values.
 - Only literal IP addresses are accepted for `bind`.
 - Public listener addresses must be unique, fixed targets must be distinct, and fixed targets cannot overlap public listeners that bind IPv4 loopback or a compatible wildcard address. All public sockets must bind successfully before traffic is accepted.
-- Durations are integer seconds, bounded by 31,536,000 (365 days). Only `idle` accepts zero.
+- Durations are integer seconds, bounded by 31,536,000 (365 days). Only `idle` and `failure_cooldown` accept zero. The initial `failure_cooldown` must be at most `failure_cooldown_max`.
 - `max_connections` and `healthcheck_retries` must be positive integers.
 - Commands require a nonempty executable and NUL-free arguments. Working directories must be NUL-free.
 - Environment keys must be nonempty and contain neither an equals sign nor a NUL. Values must be strings without NUL characters. `PORT`, `HOST` and `LAZY_SOCKET` are reserved.
 - `foreground = false` requires `stop`.
+- `depends_on` belongs in a service table. Each entry must name a different configured service. Duplicate entries, self-dependencies and cycles are rejected.
 
 See the [complete sample file](../config.example.toml), [examples](examples.md), [networking](networking.md) and [health checks](health-checks.md).

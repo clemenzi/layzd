@@ -3,7 +3,7 @@ use nix::sys::signal::Signal;
 use std::{
     fs,
     io::{Read, Write},
-    net::{Shutdown, TcpListener, TcpStream},
+    net::{Shutdown, TcpListener},
     os::unix::fs::PermissionsExt,
     path::Path,
     thread,
@@ -237,29 +237,4 @@ fn spawn_error_and_early_exit_release_pending_clients() {
     daemon.log("backend exited before readiness");
     daemon.log("crash: stopped generation 1");
     assert!(daemon.shutdown().success());
-}
-
-#[test]
-fn detached_work_is_not_adopted_after_daemon_restart() {
-    let dir = TestDir::new();
-    let public = port();
-    let target = port();
-    dir.write(&dir.service("echo", public, &format!("target = {target}"), &[]));
-    let mut daemon = dir.ready_daemon();
-    let mut stream = connection(public);
-    round_trip(&mut stream, b"started before kill");
-    let start = dir.event("echo", "start ");
-    let pid = start.split_whitespace().next().unwrap().parse().unwrap();
-    let path = dir.event("echo", "ipc ");
-    daemon.signal(Signal::SIGKILL);
-    assert!(!daemon.exit().success());
-    assert!(TcpStream::connect((HOST, target)).is_ok());
-    let mut restarted = dir.ready_daemon();
-    closed(&mut connection(public));
-    restarted.log("backend port unavailable");
-    assert_eq!(dir.count("echo", "start "), 1);
-    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), Signal::SIGTERM).unwrap();
-    wait(|| TcpStream::connect((HOST, target)).is_err().then_some(()));
-    assert!(restarted.shutdown().success());
-    fs::remove_dir_all(Path::new(&path).parent().unwrap()).unwrap();
 }

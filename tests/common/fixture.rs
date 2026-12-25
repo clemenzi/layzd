@@ -125,7 +125,7 @@ pub fn run(mode: &str) {
             fs::write(dir.join("pid"), process::id().to_string()).unwrap();
             event(format!("ipc {socket}"));
             event(format!("start {} {port}", process::id()));
-            if env::var_os("CRASH").is_some() {
+            if env::var_os("CRASH").is_some() || dir.join("crash").exists() {
                 process::exit(23);
             }
             if env::var_os("START_GATE").is_some() {

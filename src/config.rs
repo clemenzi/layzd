@@ -1,6 +1,6 @@
 use serde::Deserialize;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     env, fs,
     io::{self, ErrorKind},
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -11,9 +11,10 @@ use std::{
 pub const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const MAX_SECONDS: u64 = 365 * 24 * 60 * 60;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Service {
     pub name: String,
+    pub depends_on: Vec<String>,
     pub listen: SocketAddr,
     pub target: Option<u16>,
     pub command: Vec<String>,
@@ -28,6 +29,9 @@ pub struct Service {
     pub idle: Duration,
     pub startup_timeout: Duration,
     pub stop_timeout: Duration,
+    pub failure_cooldown: Duration,
+    pub failure_cooldown_max: Duration,
+    pub failure_cooldown_reset: Duration,
     pub max_connections: usize,
 }
 
@@ -35,6 +39,7 @@ pub struct Service {
 #[serde(deny_unknown_fields)]
 struct Settings {
     port: Option<u16>,
+    depends_on: Option<Vec<String>>,
     command: Option<Vec<String>>,
     bind: Option<IpAddr>,
     target: Option<u16>,
@@ -49,12 +54,16 @@ struct Settings {
     idle: Option<u64>,
     startup_timeout: Option<u64>,
     stop_timeout: Option<u64>,
+    failure_cooldown: Option<u64>,
+    failure_cooldown_max: Option<u64>,
+    failure_cooldown_reset: Option<u64>,
     max_connections: Option<usize>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
+    status_socket: Option<PathBuf>,
     #[serde(default)]
     defaults: Settings,
     services: BTreeMap<String, Settings>,
@@ -64,20 +73,32 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, message.into())
 }
 
-pub fn load() -> io::Result<Vec<Service>> {
+pub struct Config {
+    pub services: Vec<Service>,
+    pub status_socket: Option<PathBuf>,
+}
+
+pub fn path() -> io::Result<PathBuf> {
     let dir = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
         .ok_or_else(|| invalid("HOME is unset and XDG_CONFIG_HOME is not absolute"))?;
-    let path = dir.join("lazy/services.toml");
-    let data = fs::read_to_string(&path)
+    Ok(dir.join("lazy/services.toml"))
+}
+
+pub fn load(path: &std::path::Path) -> io::Result<Config> {
+    let data = fs::read_to_string(path)
         .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))?;
     parse(&data).map_err(|error| invalid(format!("{}: {error}", path.display())))
 }
 
-fn parse(data: &str) -> io::Result<Vec<Service>> {
-    let File { defaults, services } = toml::from_str(data).map_err(|error| {
+fn parse(data: &str) -> io::Result<Config> {
+    let File {
+        status_socket,
+        defaults,
+        services,
+    } = toml::from_str(data).map_err(|error| {
         let line = error.span().map_or(1, |span| {
             data.as_bytes()[..span.start].split(|&b| b == b'\n').count()
         });
@@ -96,8 +117,17 @@ fn parse(data: &str) -> io::Result<Vec<Service>> {
         .unwrap_or("syntax or field value");
         invalid(format!("invalid TOML configuration on line {line}: {kind}"))
     })?;
-    if defaults.port.is_some() || defaults.command.is_some() {
-        return Err(invalid("port and command belong in a service table"));
+    if status_socket.as_ref().is_some_and(|path| {
+        !path.is_absolute()
+            || path.file_name().is_none_or(|name| name == ".status.lock")
+            || path.as_os_str().as_encoded_bytes().contains(&0)
+    }) {
+        return Err(invalid("status_socket must be an absolute socket path"));
+    }
+    if defaults.port.is_some() || defaults.command.is_some() || defaults.depends_on.is_some() {
+        return Err(invalid(
+            "port, command and depends_on belong in a service table",
+        ));
     }
     defaults
         .validate()
@@ -140,7 +170,59 @@ fn parse(data: &str) -> io::Result<Vec<Service>> {
             "backend target {port} conflicts with a public listener"
         )));
     }
-    Ok(result)
+    validate_dependencies(&result)?;
+    Ok(Config {
+        services: result,
+        status_socket,
+    })
+}
+
+fn validate_dependencies(services: &[Service]) -> io::Result<()> {
+    let mut remaining: HashMap<_, _> = services
+        .iter()
+        .map(|service| (service.name.as_str(), service.depends_on.len()))
+        .collect();
+    let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
+    for service in services {
+        let mut seen = HashSet::new();
+        for dependency in &service.depends_on {
+            if dependency == &service.name || !remaining.contains_key(dependency.as_str()) {
+                return Err(invalid(format!(
+                    "{}: invalid dependency {dependency}",
+                    service.name
+                )));
+            }
+            if !seen.insert(dependency) {
+                return Err(invalid(format!(
+                    "{}: duplicate dependency {dependency}",
+                    service.name
+                )));
+            }
+            dependents
+                .entry(dependency)
+                .or_default()
+                .push(&service.name);
+        }
+    }
+    let mut ready: Vec<_> = remaining
+        .iter()
+        .filter_map(|(&name, &count)| (count == 0).then_some(name))
+        .collect();
+    let mut visited = 0;
+    while let Some(name) = ready.pop() {
+        visited += 1;
+        for dependent in dependents.remove(name).into_iter().flatten() {
+            let count = remaining.get_mut(dependent).unwrap();
+            *count -= 1;
+            if *count == 0 {
+                ready.push(dependent);
+            }
+        }
+    }
+    if visited != services.len() {
+        return Err(invalid("service dependency cycle"));
+    }
+    Ok(())
 }
 
 impl Settings {
@@ -158,6 +240,9 @@ impl Settings {
             ("idle", self.idle, 0),
             ("startup_timeout", self.startup_timeout, 1),
             ("stop_timeout", self.stop_timeout, 1),
+            ("failure_cooldown", self.failure_cooldown, 0),
+            ("failure_cooldown_max", self.failure_cooldown_max, 1),
+            ("failure_cooldown_reset", self.failure_cooldown_reset, 1),
             ("healthcheck_interval", self.healthcheck_interval, 1),
             ("healthcheck_timeout", self.healthcheck_timeout, 1),
         ] {
@@ -206,8 +291,22 @@ impl Settings {
         if !foreground && stop.is_none() {
             return Err(invalid("foreground = false requires a stop command"));
         }
+        let failure_cooldown = self
+            .failure_cooldown
+            .or(defaults.failure_cooldown)
+            .unwrap_or(0);
+        let failure_cooldown_max = self
+            .failure_cooldown_max
+            .or(defaults.failure_cooldown_max)
+            .unwrap_or(60);
+        if failure_cooldown > failure_cooldown_max {
+            return Err(invalid(
+                "failure_cooldown must not exceed failure_cooldown_max",
+            ));
+        }
         Ok(Service {
             name: name.into(),
+            depends_on: self.depends_on.unwrap_or_default(),
             listen: SocketAddr::new(
                 self.bind.or(defaults.bind).unwrap_or(LOOPBACK.into()),
                 self.port.ok_or_else(|| invalid("missing port"))?,
@@ -245,6 +344,13 @@ impl Settings {
             stop_timeout: Duration::from_secs(
                 self.stop_timeout.or(defaults.stop_timeout).unwrap_or(5),
             ),
+            failure_cooldown: Duration::from_secs(failure_cooldown),
+            failure_cooldown_max: Duration::from_secs(failure_cooldown_max),
+            failure_cooldown_reset: Duration::from_secs(
+                self.failure_cooldown_reset
+                    .or(defaults.failure_cooldown_reset)
+                    .unwrap_or(30),
+            ),
             max_connections: self
                 .max_connections
                 .or(defaults.max_connections)
@@ -279,7 +385,8 @@ mod tests {
             command = ["start"]
         "#,
         )
-        .unwrap();
+        .unwrap()
+        .services;
         let normal = &services[0];
         assert!(normal.foreground);
         assert!(normal.healthcheck.is_none());
@@ -311,7 +418,8 @@ mod tests {
             healthcheck_retries = 1
         "#,
         )
-        .unwrap();
+        .unwrap()
+        .services;
         let detached = &services[0];
         assert!(!detached.foreground);
         assert_eq!(detached.stop.as_deref().unwrap(), ["stop"]);
@@ -325,6 +433,41 @@ mod tests {
         assert_eq!(foreground.healthcheck_interval, Duration::from_secs(6));
         assert_eq!(foreground.healthcheck_timeout, Duration::from_secs(3));
         assert_eq!(foreground.healthcheck_retries, 1);
+    }
+
+    #[test]
+    fn failure_cooldown_defaults_and_overrides() {
+        let services = parse("[services.test]\nport = 80\ncommand = [\"start\"]")
+            .unwrap()
+            .services;
+        assert_eq!(services[0].failure_cooldown, Duration::ZERO);
+        assert_eq!(services[0].failure_cooldown_max, Duration::from_secs(60));
+        assert_eq!(services[0].failure_cooldown_reset, Duration::from_secs(30));
+
+        let services = parse(
+            r#"
+            [defaults]
+            failure_cooldown = 5
+            failure_cooldown_max = 20
+            failure_cooldown_reset = 15
+
+            [services.disabled]
+            port = 8080
+            command = ["start"]
+            failure_cooldown = 0
+
+            [services.enabled]
+            port = 8081
+            command = ["start"]
+            failure_cooldown_max = 10
+        "#,
+        )
+        .unwrap()
+        .services;
+        assert_eq!(services[0].failure_cooldown, Duration::ZERO);
+        assert_eq!(services[1].failure_cooldown, Duration::from_secs(5));
+        assert_eq!(services[1].failure_cooldown_max, Duration::from_secs(10));
+        assert_eq!(services[1].failure_cooldown_reset, Duration::from_secs(15));
     }
 
     #[test]

@@ -80,12 +80,12 @@ The user manager will then be available from boot and persist after logout. Ensu
 | --- | --- |
 | `systemctl --user start lazyd.service` | Start |
 | `systemctl --user stop lazyd.service` | Stop gracefully |
-| `systemctl --user restart lazyd.service` | Stop and start, applying edited TOML |
+| `systemctl --user restart lazyd.service` | Stop and start |
 | `systemctl --user status lazyd.service` | Inspect status |
 | `journalctl --user -u lazyd.service -f` | Follow daemon and backend logs |
 | `systemctl --user disable --now lazyd.service` | Stop and disable automatic startup |
 
-After editing the unit itself, run `systemctl --user daemon-reload` before restarting. A TOML-only change requires just a restart.
+After editing the unit itself, run `systemctl --user daemon-reload` before restarting. For TOML-only changes, send `SIGHUP` to the main daemon PID shown by `systemctl --user status lazyd.service` and check its journal.
 
 ## System service (start at boot)
 
@@ -152,12 +152,12 @@ sudo journalctl -u lazyd.service -n 50 --no-pager
 | --- | --- |
 | `sudo systemctl start lazyd.service` | Start |
 | `sudo systemctl stop lazyd.service` | Stop gracefully |
-| `sudo systemctl restart lazyd.service` | Restart and apply TOML changes |
+| `sudo systemctl restart lazyd.service` | Stop and start |
 | `sudo systemctl status lazyd.service` | Inspect status |
 | `sudo journalctl -u lazyd.service -f` | Follow logs |
 | `sudo systemctl disable --now lazyd.service` | Stop and disable automatic startup |
 
-Reload the system manager with `sudo systemctl daemon-reload` after modifying the unit file.
+Reload the system manager with `sudo systemctl daemon-reload` after modifying the unit file. For TOML-only changes, send `SIGHUP` to the main daemon PID shown by `sudo systemctl status lazyd.service` and check its journal.
 
 ## Shutdown behavior
 
